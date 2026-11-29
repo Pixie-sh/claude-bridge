@@ -282,7 +282,10 @@ test('a quota warning does not block later traffic', async () => {
 });
 test('a late quota denial still finishes the turn, then cools down', async () => {
   expect((await post('quota_late')).status).toBe(200);
-  const res = await post('hi'); expect(res.status).toBe(429);
+  // The notice follows the reply, so the client can have its answer before the bridge has read it.
+  let res = await post('hi');
+  for (let i = 0; i < 20 && res.status === 200; i++) { await Bun.sleep(10); res = await post('hi'); }
+  expect(res.status).toBe(429);
   expect(Number(res.headers.get('retry-after'))).toBeGreaterThan(3000);
 });
 test('does not report success on a late CLI failure', async () => {
