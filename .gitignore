@@ -1,0 +1,5 @@
+node_modules/
+.env
+*.log
+# Local notes, never published.
+claude-proxy-litellm.md

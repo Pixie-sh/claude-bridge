@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="A single-file Bun server that exposes a logged-in Claude Code CLI as an Anthropic-compatible /v1/messages endpoint, behind one shared key.">
+<title>claude-bridge</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;700;800&display=swap">
+<style>
+/* Layout: pixie.sh's look — black ground, white Inter, and the red/green/blue channel offset
+   on headings, labels and card edges. Single dark theme by design. */
+:root {
+  --bg: #0a0a0a;
+  --black: #000;
+  --raise: #1a1a1a;
+  --ink: #fff;
+  --muted: #b9b9b9;
+  --line: #2a2a2a;
+  --r: #e52320;
+  --g: #00ff00;
+  --b: #0000ff;
+  --g-soft: rgba(0, 255, 0, 0.1);
+  --g-line: rgba(0, 255, 0, 0.3);
+  --body: Inter, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --split: -2px -1.2px 0 var(--r), -2.5px -0.6px 0 var(--g);
+  --edges: -3px 3px 0 var(--r), -1.5px -1.5px 0 var(--b), 2px -2px 0 var(--g);
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 400 1.0625rem/1.6 var(--body); }
+.wrap {
+  max-width: 68rem; margin-inline: auto;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+a { color: inherit; text-decoration-color: var(--g); text-underline-offset: 0.2em; transition: color 0.3s ease, text-shadow 0.3s ease; }
+a:hover { color: var(--g); text-shadow: -2px -0.1px 0 var(--b), -3px -0.1px 0 var(--r); }
+:focus-visible { outline: 2px solid var(--g); outline-offset: 3px; }
+code, pre, .mono { font-family: var(--mono); }
+p code, li code, td code { font-size: 0.88em; color: var(--g); background: var(--g-soft); padding: 0.08em 0.35em; border-radius: 3px; }
+h1, h2, h3 { font-family: var(--body); text-wrap: balance; margin: 0; }
+p { margin: 0; max-width: 62ch; }
+
+/* top bar */
+.top { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; flex-wrap: wrap; padding-block: 1.25rem; }
+.top .name { font: 700 1rem var(--body); letter-spacing: -0.01em; text-shadow: var(--split); }
+.top nav { display: flex; gap: 1.5rem; font-size: 0.95rem; }
+.top nav a { text-decoration: none; }
+
+/* hero */
+.hero { padding-block: 3.5rem 4rem; display: flex; flex-direction: column; gap: 2rem; }
+h1 {
+  font-size: clamp(2.5rem, 7.4vw, 5.5rem); font-weight: 800; line-height: 1; letter-spacing: -0.04em; max-width: 14ch;
+  padding-left: 0.1em;
+  text-shadow: -0.06em 0.04em 0 var(--r), -0.06em -0.03em 0 var(--b), -0.08em -0.07em 0 var(--g);
+}
+h1 em { font-style: normal; }
+.lede { font-size: 1.25rem; font-weight: 300; line-height: 1.5; max-width: 54ch; }
+.cmd { display: flex; align-items: stretch; background: var(--black); color: var(--ink); max-width: 100%; width: fit-content; box-shadow: var(--edges); margin-left: 3px; }
+.cmd pre { margin: 0; padding: 0.9rem 1rem; overflow-x: auto; font-size: 0.9rem; min-width: 0; }
+.cmd pre::before { content: "$ "; color: var(--g); }
+.cmd button { font: 700 0.8rem var(--body); color: var(--g); background: var(--g-soft); border: 0; border-left: 2px solid var(--g); padding: 0 1.1rem; cursor: pointer; transition: background 0.2s ease; }
+.cmd button:hover { background: rgba(0, 255, 0, 0.2); }
+.fine { font-size: 0.92rem; color: var(--muted); }
+
+/* bands: the green rule with its blue echo, as on pixie.sh's track line */
+section { padding-block: 4rem; display: flex; flex-direction: column; gap: 2rem; position: relative; }
+section::before { content: ""; position: absolute; top: 0; left: 0; width: 100%; height: 4px; background: var(--g); box-shadow: -3px 2px 0 var(--b); }
+.label { font: 400 0.95rem var(--body); letter-spacing: 0.04em; text-transform: uppercase; color: var(--ink); text-shadow: var(--split); }
+h2 { font-size: clamp(1.9rem, 4vw, 3rem); font-weight: 700; line-height: 1.08; letter-spacing: -0.03em; max-width: 22ch; }
+h3 { font-size: 1.15rem; font-weight: 700; letter-spacing: -0.01em; }
+.head { display: flex; flex-direction: column; gap: 0.85rem; }
+.head p { font-weight: 300; }
+
+/* before / after figure */
+.fig { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); gap: 2rem; padding-inline: 3px; }
+.panel { background: var(--black); box-shadow: var(--edges); padding: 1.35rem; display: flex; flex-direction: column; gap: 1.1rem; min-width: 0; }
+.panel h3 { font: 700 0.8rem var(--body); letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); }
+.rows { display: grid; gap: 0.5rem; }
+.row { display: grid; grid-template-columns: 1fr 2.5rem 1fr; align-items: center; }
+.chip { font: 700 0.85rem var(--body); letter-spacing: 0.02em; border: 1px solid var(--line); background: var(--raise); padding: 0.55rem 0.7rem; min-width: 0; overflow-wrap: anywhere; }
+.chip.silo { border: 1px dashed var(--r); background: transparent; color: var(--muted); font-weight: 400; }
+.wire { height: 0; border-top: 1px dashed var(--muted); }
+.merge { display: grid; grid-template-columns: 1fr 2.5rem 1fr; align-items: stretch; }
+.merge .rows { align-content: center; }
+.merge .bus { border: 2px solid var(--g); border-left: 0; margin-block: 1.1rem; box-shadow: 2px 1px 0 var(--b); }
+.owner { display: flex; flex-direction: column; justify-content: center; gap: 0.5rem; }
+.owner .chip { border: 2px solid var(--g); background: var(--g-soft); color: var(--g); }
+.owner .down { font: 400 0.8rem var(--mono); color: var(--muted); padding-left: 0.7rem; }
+.panel p { font-size: 0.97rem; color: var(--muted); }
+
+/* lists of points */
+.points { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr)); gap: 2rem 2.5rem; }
+.points div { display: flex; flex-direction: column; gap: 0.45rem; min-width: 0; }
+.points h3 { text-shadow: -2px 1px 0 var(--b); }
+.points p { font-size: 1rem; color: var(--muted); }
+
+/* tables */
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 0.95rem; }
+th, td { text-align: left; padding: 0.7rem 1rem 0.7rem 0; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th { font: 700 0.75rem var(--body); letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); border-bottom-color: var(--r); }
+td.mono, td .mono { font-size: 0.88rem; font-variant-numeric: tabular-nums; }
+.yes { color: var(--g); font-weight: 700; }
+.no { color: var(--muted); }
+
+/* tabs */
+.tabs { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+.tabs button { font: 700 0.85rem var(--body); color: var(--muted); background: transparent; border: 2px solid var(--line); padding: 0.45rem 0.85rem; cursor: pointer; transition: all 0.2s ease; }
+.tabs button:hover { color: var(--g); border-color: var(--g-line); }
+.tabs button[aria-selected="true"] { color: var(--g); border-color: var(--g); background: var(--g-soft); }
+.snippet { background: var(--black); color: var(--ink); border: 2px solid rgba(0, 255, 0, 0.2); overflow-x: auto; }
+.snippet pre { margin: 0; padding: 1rem 1.1rem; font-size: 0.88rem; line-height: 1.55; }
+.snippet .where { display: block; color: var(--g); opacity: 0.7; }
+
+/* numbered usage steps */
+.steps { counter-reset: step; list-style: none; margin: 0; padding: 0; display: grid; gap: 2rem; }
+.steps > li { counter-increment: step; display: grid; grid-template-columns: 3rem 1fr; gap: 0.4rem 1rem; min-width: 0; }
+.steps > li::before { content: counter(step, decimal-leading-zero); grid-row: span 3; font: 800 1.6rem/1 var(--body); text-shadow: var(--split); }
+.steps > li > * { min-width: 0; }
+.steps p { color: var(--muted); }
+
+/* headline numbers */
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: 2rem; padding-inline: 3px; }
+.stat { background: var(--black); box-shadow: var(--edges); padding: 1.2rem 1.35rem; display: flex; flex-direction: column; gap: 0.4rem; }
+.stat b { font: 800 2.4rem/1 var(--body); letter-spacing: -0.03em; color: var(--g); }
+.stat span { font-size: 0.95rem; color: var(--muted); }
+td.wrapok { white-space: normal; min-width: 14rem; }
+
+.status { display: grid; gap: 0.7rem; padding: 0; margin: 0; list-style: none; max-width: 62ch; }
+.status li { display: grid; grid-template-columns: 6.5rem 1fr; gap: 0.75rem; align-items: baseline; }
+.status .tag { font: 700 0.75rem var(--body); letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+.status .tag.ok { color: var(--g); }
+
+footer { border-top: 1px solid var(--r); box-shadow: 0 -2px 0 -1px var(--b); padding-block: 2rem 3rem; font-size: 0.92rem; color: var(--muted); display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; justify-content: space-between; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <span class="name">claude-bridge</span>
+    <nav>
+      <a href="#how">How it works</a>
+      <a href="#accounts">Accounts</a>
+      <a href="#performance">Performance</a>
+      <a href="#usage">Usage</a>
+      <a href="https://github.com/pixie-sh/claude-bridge/blob/main/LIMITS.md">Limits</a>
+      <a href="https://github.com/pixie-sh/claude-bridge">GitHub</a>
+      <a href="https://pixie.sh">pixie.sh</a>
+    </nav>
+  </header>
+
+  <div class="hero">
+    <h1>One Claude login. <em>One Messages endpoint.</em></h1>
+    <p class="lede">claude-bridge exposes a logged-in Claude Code CLI as an Anthropic-compatible <code>POST /v1/messages</code> endpoint, so a gateway, an internal tool or a script can use the subscription without ever holding the login.</p>
+    <div class="cmd">
+      <pre id="install-cmd">curl -fsSL https://pixie-sh.github.io/claude-bridge/install.sh | sh</pre>
+      <button type="button" id="copy-install" data-copy="install-cmd">Copy</button>
+    </div>
+    <p class="fine">Needs <a href="https://bun.sh">Bun</a> and a signed-in <code>claude</code> CLI, on macOS or Linux. Installs the <code>claude-bridge</code> command for you only: no root, no service. Prefer to read first? <a href="install.sh">Download install.sh</a>, read it, then run it. MIT licensed.</p>
+  </div>
+
+  <section id="problem">
+    <div class="head">
+      <span class="label">The problem</span>
+      <h2>Only the official CLI can use a subscription login.</h2>
+      <p>Your gateway, your scripts and your internal tools speak the Anthropic Messages format. The subscription you pay for is reachable only through <code>claude</code>. Copying the login into every tool spreads a credential you cannot scope.</p>
+    </div>
+    <div class="fig">
+      <div class="panel">
+        <h3>The login in every tool</h3>
+        <div class="rows">
+          <div class="row"><span class="chip">LiteLLM</span><span class="wire"></span><span class="chip silo">a copy of the login</span></div>
+          <div class="row"><span class="chip">internal tool</span><span class="wire"></span><span class="chip silo">a copy of the login</span></div>
+          <div class="row"><span class="chip">script</span><span class="wire"></span><span class="chip silo">a copy of the login</span></div>
+        </div>
+        <p>Each copy is the whole account. None of them can be revoked on its own.</p>
+      </div>
+      <div class="panel">
+        <h3>One bridge holds it</h3>
+        <div class="merge">
+          <div class="rows">
+            <span class="chip">LiteLLM</span>
+            <span class="chip">internal tool</span>
+            <span class="chip">script</span>
+          </div>
+          <span class="bus"></span>
+          <div class="owner">
+            <span class="chip">claude-bridge</span>
+            <span class="down">↓ one CLI child per turn</span>
+            <span class="chip">claude CLI login</span>
+          </div>
+        </div>
+        <p>Callers hold one shared bridge key, which you can rotate. The login stays with one service user.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="how">
+    <div class="head">
+      <span class="label">How it works</span>
+      <h2>A single file, a fresh CLI per turn, nothing left running.</h2>
+      <p><code>bridge.ts</code> has no runtime dependencies. Each accepted request starts one <code>claude</code> child with no built-in tools, settings, hooks, memory or sessions, relays its stream, and kills it at the end of the reply.</p>
+    </div>
+    <div class="points">
+      <div><h3>The Messages wire format</h3><p>Streaming SSE or a single JSON reply, text and images, thinking, <code>effort</code>, <code>max_tokens</code>, and real HTTP statuses before headers.</p></div>
+      <div><h3>Your tools, never run</h3><p>Client tools reach the model through a per-turn MCP endpoint. The reply ends at the tool call, with <code>stop_reason: "tool_use"</code>; your client runs it.</p></div>
+      <div><h3>Bounded by design</h3><p>Two turns run and four wait; the rest get <code>429</code>. A 600 s deadline, a body cap, and a group kill that takes the CLI's descendants with it.</p></div>
+      <div><h3>Quota aware</h3><p>A <code>rejected</code> quota notice cools admission down until its reset, capped at one hour, so callers back off instead of burning retries.</p></div>
+      <div><h3>Nothing leaks to the child</h3><p>The CLI gets an allowlisted environment: no bridge key, no API keys, no provider overrides. System prompts travel in a private temporary file.</p></div>
+      <div><h3>A gateway in minutes</h3><p><code>claude-bridge ai-gateway litellm</code> prints the LiteLLM model list, or adds the missing models to a running proxy with <code>--apply</code>.</p></div>
+    </div>
+  </section>
+
+  <section id="accounts">
+    <div class="head">
+      <span class="label">Multiple accounts</span>
+      <h2>One instance per Claude account, side by side.</h2>
+      <p>Every command takes <code>--instance &lt;id&gt;</code>. Each instance has its own port, its own bridge key and its own Claude login, plus its own queue and quota cooldown: one account hitting its limit does not block the others. Register them under the same model name and LiteLLM balances across them.</p>
+    </div>
+    <div class="fig">
+      <div class="panel">
+        <h3>~/.config/claude-bridge/</h3>
+        <div class="snippet"><pre>config.json        defaults + instances, no secrets
+alice/bridge.env      alice key, mode 0600
+alice/login/          alice Claude login
+alice/work/           empty dir its CLI runs in
+bob/…              same again, port 8788</pre></div>
+        <p>Flags given to <code>serve</code> are saved, so the next start needs only <code>--instance</code>. A port another instance claims is refused, even while that one is stopped.</p>
+      </div>
+      <div class="panel">
+        <h3>Behind one gateway</h3>
+        <div class="merge">
+          <div class="rows">
+            <span class="chip">LiteLLM</span>
+          </div>
+          <span class="bus"></span>
+          <div class="owner">
+            <span class="chip">alice :8787 · account A</span>
+            <span class="chip">bob :8788 · account B</span>
+          </div>
+        </div>
+        <p><code>ai-gateway litellm --apply --instance bob</code> adds the second bridge as a load-balancing peer of the first. LiteLLM moves off a bridge that is down or answers <code>429</code>.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="isolation">
+    <div class="head">
+      <span class="label">Segmentation</span>
+      <h2>Choose how far apart the accounts live.</h2>
+      <p><code>--instance</code> does the separation; <code>--runtime</code> only decides what runs it. Start with plain processes, and add Docker or a dedicated OS user only if you want the extra wall.</p>
+    </div>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>Mode</th><th>Command</th><th>What separates instances</th><th>Root</th></tr></thead>
+        <tbody>
+          <tr><td>Process</td><td class="mono">serve --instance alice</td><td class="wrapok">Own port, key and login directory. Same OS user, so one instance can read another's login files.</td><td class="no">no</td></tr>
+          <tr><td>Docker</td><td class="mono">serve --instance alice --runtime docker --detach</td><td class="wrapok">A container per instance: <code>cap_drop: ALL</code>, <code>no-new-privileges</code>, published on loopback, only its own <code>login/</code> mounted. Login never enters an image layer.</td><td class="no">no, needs Docker</td></tr>
+          <tr><td>OS user</td><td class="mono">sudo claude-bridge service install --instance bob</td><td class="wrapok">A <code>claude-bridge-bob</code> user and systemd unit with <code>ProtectSystem=strict</code> and no access to home directories. Linux only.</td><td class="yes">yes</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="performance">
+    <div class="head">
+      <span class="label">Performance</span>
+      <h2>Replies without waiting for the CLI to exit.</h2>
+      <p>The CLI prints its answer and then takes about 0.7 s more to exit. The bridge replies on the answer and kills the child, so a bridged turn finishes before a direct CLI call has even exited. The HTTP layer itself is inside the noise.</p>
+    </div>
+    <div class="stats">
+      <div class="stat"><b>~30 ms</b><span>added by the bridge over the CLI's own work</span></div>
+      <div class="stat"><b>−0.7 s</b><span>per turn, by answering on the result instead of process exit</span></div>
+      <div class="stat"><b>~0.22 s</b><span>CLI startup per turn, spawn to its first row</span></div>
+    </div>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>Scenario · same short Haiku turn</th><th>Time</th></tr></thead>
+        <tbody>
+          <tr><td>CLI called directly: answer printed</td><td class="mono">1.92–2.20 s</td></tr>
+          <tr><td>CLI called directly: process exit</td><td class="mono">2.61–2.90 s</td></tr>
+          <tr><td><span class="yes">Through the bridge</span>, full JSON response</td><td class="mono yes">1.56–2.01 s</td></tr>
+          <tr><td><span class="yes">Through the bridge</span>, streaming: first text to end</td><td class="mono yes">15–30 ms</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="fine">Informal runs on 2026-11-22: macOS, Bun 1.4.0, Claude Code 2.1.311, subscription login, <code>max_tokens</code> 32, two or three samples per row, direct and bridged calls alternated. The runs predate tool support and the current input format; the bridge now answers slightly earlier than measured here. Network and API latency dominate and will differ for you. Details in the <a href="https://github.com/pixie-sh/claude-bridge#benchmark">README</a>.</p>
+  </section>
+
+  <section id="usage">
+    <div class="head">
+      <span class="label">Usage</span>
+      <h2>From nothing to a first reply in five commands.</h2>
+      <p>Needs Bun and the <code>claude</code> CLI on Linux or macOS. Every command takes <code>--dry-run</code>, which prints each file it would write and each command it would run, and changes nothing.</p>
+    </div>
+    <ol class="steps">
+      <li><h3>Install the command</h3><p>Downloads <code>bridge.ts</code> and <code>cli.ts</code> from the latest release, checks them against <code>SHA256SUMS</code>, and puts <code>claude-bridge</code> in <code>~/.local/bin</code>.</p><div class="snippet"><pre>curl -fsSL https://pixie-sh.github.io/claude-bridge/install.sh | sh</pre></div></li>
+      <li><h3>Sign an instance in</h3><p>Each instance gets its own login; your personal <code>~/.claude</code> is never used. The CLI prints a link to open in any browser.</p><div class="snippet"><pre>claude-bridge auth --instance alice</pre></div></li>
+      <li><h3>Start it</h3><p>Binds <code>127.0.0.1:8787</code> by default. Add <code>--host</code> with a private address to reach it from another machine, or <code>--runtime docker --detach</code> to run it in a container.</p><div class="snippet"><pre>claude-bridge serve --instance alice</pre></div></li>
+      <li><h3>Check it, for free</h3><p>Runtime, endpoint health and login of every instance. Spends no quota.</p><div class="snippet"><pre>claude-bridge status</pre></div></li>
+      <li><h3>Send a turn</h3><p>Any Anthropic Messages client works: point its base URL at the bridge (no <code>/v1</code>) and use the bridge key as its API key. This spends quota.</p><div class="snippet"><pre>curl --fail-with-body -N http://127.0.0.1:8787/v1/messages \
+  -H "x-api-key: $(claude-bridge key show --instance alice)" -H 'content-type: application/json' \
+  -d '{"model":"haiku","max_tokens":32,"messages":[{"role":"user","content":"Say hello"}],"stream":true}'</pre></div></li>
+    </ol>
+  </section>
+
+  <section id="install">
+    <div class="head">
+      <span class="label">Recipes</span>
+      <h2>Run it the way your host wants.</h2>
+      <p>A service that survives reboots, a second account, a container, or a gateway in front.</p>
+    </div>
+    <div>
+      <div class="tabs" role="tablist" aria-label="Platform">
+        <button type="button" role="tab" id="tab-linux" aria-controls="snip" aria-selected="true" data-agent="linux">Linux</button>
+        <button type="button" role="tab" id="tab-macos" aria-controls="snip" aria-selected="false" data-agent="macos">macOS</button>
+        <button type="button" role="tab" id="tab-docker" aria-controls="snip" aria-selected="false" data-agent="docker">Docker</button>
+        <button type="button" role="tab" id="tab-litellm" aria-controls="snip" aria-selected="false" data-agent="litellm">LiteLLM</button>
+        <button type="button" role="tab" id="tab-accounts" aria-controls="snip" aria-selected="false" data-agent="accounts">Two accounts</button>
+      </div>
+    </div>
+    <div class="snippet" id="snip" role="tabpanel" aria-labelledby="tab-linux"><pre id="snip-pre"></pre></div>
+    <p class="fine">Every authenticated request can spend subscription quota. Some models, notably Fable, can use paid usage credits on some plans, and a headless CLI spends them without asking.</p>
+  </section>
+
+  <section id="status">
+    <div class="head">
+      <span class="label">Status</span>
+      <h2>What works today, and what does not yet.</h2>
+      <p>Read <a href="https://github.com/pixie-sh/claude-bridge/blob/main/LIMITS.md">LIMITS.md</a> before putting traffic behind it. Whether routing a subscription this way fits your plan's terms is a question you have to settle yourself.</p>
+    </div>
+    <ul class="status">
+      <li><span class="tag ok">Works</span><span>Behind LiteLLM on macOS, with Haiku and Sonnet 5.5: plain and streaming replies, history, images, tool calls and effort.</span></li>
+      <li><span class="tag ok">Works</span><span>Behind LiteLLM on Linux: short chat turns with Haiku, Sonnet and Opus 5.5.</span></li>
+      <li><span class="tag ok">Works</span><span>The bridge on macOS in a terminal, with a subscription login.</span></li>
+      <li><span class="tag ok">Works</span><span>An instance installed with <code>install.sh</code>, signed in with <code>auth --instance</code> and served on a fresh Ubuntu container: health, input rejections, plain, streamed and tool-call turns from another machine.</span></li>
+      <li><span class="tag">New</span><span>Two instances signed in to two real accounts, the docker runtime on a real host, and the launchd agent: tested offline, not yet live. Several instances on macOS are untested, because the login lives in the keychain.</span></li>
+      <li><span class="tag">Not yet</span><span>Per-caller keys, budgets or audit. One shared key gates the endpoint; put a gateway in front for per-key policy.</span></li>
+    </ul>
+  </section>
+
+  <footer>
+    <span>Made by <a href="https://pixie.sh">Pixie</a>. MIT. Built on <a href="https://bun.sh">Bun</a>, <a href="https://docs.anthropic.com/en/docs/claude-code">Claude Code</a> and the <a href="https://modelcontextprotocol.io">Model Context Protocol</a>, inspired by <a href="https://github.com/BerriAI/litellm">LiteLLM</a>. Not affiliated with Anthropic, Bun or BerriAI.</span>
+    <a href="https://github.com/pixie-sh/claude-bridge">github.com/pixie-sh/claude-bridge</a>
+  </footer>
+</div>
+
+<script>
+(function () {
+  var snippets = {
+    linux: ['# a systemd service under its own claude-bridge user', 'sudo "$(command -v bun)" ~/.local/share/claude-bridge/cli.ts service install --cli /usr/local/bin/claude --dry-run\nsudo "$(command -v bun)" ~/.local/share/claude-bridge/cli.ts service install --cli /usr/local/bin/claude\n\n# sign the service user in, once\nsudo -u claude-bridge env HOME=/var/lib/claude-bridge /usr/local/bin/claude auth login --claudeai\nsudo claude-bridge status'],
+    macos: ['# a launchd agent that runs as you, with your own login', 'claude auth login\nclaude-bridge service install --dry-run\nclaude-bridge service install\nclaude-bridge status'],
+    docker: ['# one instance per Claude account; --runtime docker runs it in a container', 'claude-bridge serve --instance alice --runtime docker --dry-run\nclaude-bridge auth --instance alice --runtime docker\nclaude-bridge serve --instance alice --runtime docker --detach\nclaude-bridge status'],
+    litellm: ['# print the model list, or add the missing models to a running proxy', 'claude-bridge ai-gateway litellm\nLITELLM_MASTER_KEY=... claude-bridge ai-gateway litellm --apply --litellm-url http://127.0.0.1:4000'],
+    accounts: ['# one instance per account, each with its own port, key and login', 'claude-bridge auth --instance alice\nclaude-bridge auth --instance bob --runtime docker\nclaude-bridge serve --instance alice --port 8787\nclaude-bridge serve --instance bob --runtime docker --detach\nclaude-bridge status\n\n# same model names on both: LiteLLM balances across the accounts\nclaude-bridge ai-gateway litellm --apply --instance alice\nclaude-bridge ai-gateway litellm --apply --instance bob']
+  };
+  var pre = document.getElementById('snip-pre');
+  var panel = document.getElementById('snip');
+  var tabs = document.querySelectorAll('.tabs button');
+  function show(agent) {
+    pre.textContent = '';
+    var where = document.createElement('span');
+    where.className = 'where';
+    where.textContent = snippets[agent][0];
+    pre.appendChild(where);
+    pre.appendChild(document.createTextNode(snippets[agent][1]));
+    tabs.forEach(function (t) {
+      var on = t.dataset.agent === agent;
+      t.setAttribute('aria-selected', on ? 'true' : 'false');
+      if (on) panel.setAttribute('aria-labelledby', t.id);
+    });
+  }
+  tabs.forEach(function (t) { t.addEventListener('click', function () { show(t.dataset.agent); }); });
+  show('linux');
+
+  var btn = document.getElementById('copy-install');
+  btn.addEventListener('click', function () {
+    var el = document.getElementById(btn.dataset.copy);
+    function select() {
+      var r = document.createRange(); r.selectNodeContents(el);
+      var s = getSelection(); s.removeAllRanges(); s.addRange(r);
+    }
+    try {
+      navigator.clipboard.writeText(el.textContent).then(function () {
+        btn.textContent = 'Copied';
+        setTimeout(function () { btn.textContent = 'Copy'; }, 1500);
+      }, select);
+    } catch (e) { select(); }
+  });
+})();
+</script>
+</body>
+</html>

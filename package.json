@@ -1,0 +1,23 @@
+{
+  "name": "claude-bridge",
+  "version": "0.1.0",
+  "description": "Anthropic Messages endpoint backed by a logged-in Claude Code subscription login",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "bun bridge.ts",
+    "test": "bun test",
+    "check": "tsc --noEmit"
+  },
+  "engines": {
+    "bun": ">=1.1.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.1.14",
+    "@types/node": "^22.10.2",
+    "typescript": "^5.7.2"
+  },
+  "bin": {
+    "claude-bridge": "cli.ts"
+  }
+}
