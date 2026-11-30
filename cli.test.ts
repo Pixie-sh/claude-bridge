@@ -1,5 +1,5 @@
 import {test,expect} from 'bun:test';
-import {main, instance, parseEnv, endpoint, systemdUnit, launchdPlist, dockerFiles, litellmModels, litellmYaml, usageSummary, VERSION, MODELS} from './cli';
+import {main, instance, parseEnv, endpoint, systemdUnit, launchdPlist, dockerFiles, litellmModels, litellmYaml, usageSummary, usageText, VERSION, MODELS} from './cli';
 import {bridge} from './bridge';
 import {once} from 'node:events';
 import {createServer} from 'node:http';
@@ -23,6 +23,10 @@ process.env.XDG_CONFIG_HOME = noConfig;
 
 test('installs stamp the CLI version, which matches the package', async () => {
   expect(VERSION).toBe(JSON.parse(await readFile(join(import.meta.dir, 'package.json'), 'utf8')).version);
+  const v = await cli(['version']);
+  expect(v.code).toBe(0);
+  expect(v.out.trim()).toMatch(/^claude-bridge \d+\.\d+\.\d+\+(?:[a-f0-9]{12,}(?:-dirty)?|unknown)$/);
+  expect((await cli(['--version'])).out).toBe(v.out);
   const linux = await cli(['service','install','--dry-run','--cli','/usr/local/bin/claude'],'linux');
   expect(linux.code).toBe(0);
   expect(linux.out).toContain('write /opt/claude-bridge/version');
@@ -39,6 +43,11 @@ test('usage adds up the bridge request log and ignores everything else', () => {
   expect(s.errors).toBe(2);
   expect(s.models.m1).toEqual({requests:2,errors:1,in_tokens:10,out_tokens:2,cache_read:100,cache_write:5,utilization:37});
   expect(s.models.m2.utilization).toBeUndefined();
+  const report = usageText('rs', s, '50');
+  expect(report).toContain('m1: 37%');
+  expect(report).toContain('3 requests, 2 failed (last 50 log lines)');
+  expect(report).toMatch(/m1\s+2\s+1\s+10\s+2\s+100\s+5/);
+  expect(usageText('rs', usageSummary(''), '50')).toContain('not reported');
 });
 test('reads environment files and finds the local endpoint', () => {
   expect(parseEnv('# note\nA=1\n\nB=x=y\nbroken\n')).toEqual({A:'1',B:'x=y'});

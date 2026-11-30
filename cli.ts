@@ -14,6 +14,14 @@ const NAME = 'claude-bridge';
 // Stamped into every install, so "status" can tell a running bridge's code from this CLI's.
 // Kept equal to package.json by a test; bump both together.
 export const VERSION = '0.1.0';
+function revision(): string {
+  const stamped = '__BRIDGE_REVISION__';
+  if (!stamped.startsWith('__')) return stamped;
+  if (!existsSync(join(import.meta.dir, '.git'))) return 'unknown';
+  const git = spawnSync('git', ['describe', '--always', '--abbrev=12', '--match', '', '--dirty'], {cwd: import.meta.dir, encoding: 'utf8'});
+  return git.status === 0 ? git.stdout.trim() : 'unknown';
+}
+const buildVersion = () => `${VERSION}+${revision()}`;
 // A system service lives under /opt and runs as its own user; a launchd agent or a container
 // belongs to the person who installed it.
 const SYSTEM_DIR = `/opt/${NAME}`, UNITS = '/etc/systemd/system';
@@ -46,6 +54,7 @@ const plistPath = () => join(home(), 'Library/LaunchAgents', `${NAME}.plist`);
 export const MODELS: Record<string,string> = {'haiku5.5':'claude-haiku-5-5', 'sonnet5.5':'claude-sonnet-5-5', 'opus5.5':'claude-opus-5-5', 'fable5.2':'claude-fable-5-2'};
 const USAGE = `usage: ${NAME} <command> [--instance <id>]
 
+  version                   print CLI version and source commit (also --version)
   serve                     run an instance in this terminal: --runtime local (default) or docker
   auth [login|logout|status]  sign an instance in to its own Claude account (default: login)
   status                    state, endpoint health and login of every instance
@@ -94,6 +103,17 @@ export function usageSummary(logText: string): {requests: number, errors: number
     if (typeof row.utilization === 'number') m.utilization = row.utilization;
   }
   return {requests, errors, models};
+}
+export function usageText(name: string, s: ReturnType<typeof usageSummary>, lines: string): string {
+  const models = Object.entries(s.models).sort((a, b) => b[1].requests - a[1].requests);
+  const quota = models.flatMap(([id, m]) => m.utilization === undefined ? [] : [`${id}: ${m.utilization}%`]);
+  const rows = [['Model', 'Requests', 'Failed', 'Input', 'Output', 'Cache read', 'Cache write'],
+    ...models.map(([id, m]) => [id, ...[m.requests, m.errors, m.in_tokens, m.out_tokens, m.cache_read, m.cache_write].map(v => v.toLocaleString('en-US'))])];
+  const widths = rows[0].map((_, i) => rows.reduce((w, row) => Math.max(w, row[i].length), 0));
+  return [`Instance: ${name}`, `Account quota (last observed, not live): ${quota.join('; ') || 'not reported'}`,
+    `Bridge traffic: ${s.requests} requests, ${s.errors} failed (last ${lines} log lines)`,
+    ...rows.map(row => row.map((v, i) => i ? v.padStart(widths[i]) : v.padEnd(widths[i])).join('  ')),
+    'Tokens are reported totals only; older requests may have no token counts.'].join('\n');
 }
 const readEnv = (path: string) => { try { return parseEnv(readFileSync(path, 'utf8')); } catch { return {}; } };
 // These files are read by systemd, by a shell and by Docker, which quote differently; values
@@ -283,7 +303,7 @@ export async function main(argv: string[], platform: string = process.platform):
   let parsed;
   // A bad flag is the user's mistake, not a crash: one line, not a stack trace.
   try { parsed = parseArgs({args: argv, allowPositionals: true, options: {
-    follow: {type: 'boolean', short: 'f'}, lines: {type: 'string', short: 'n'}, help: {type: 'boolean', short: 'h'},
+    version: {type: 'boolean'}, follow: {type: 'boolean', short: 'f'}, lines: {type: 'string', short: 'n'}, help: {type: 'boolean', short: 'h'},
     host: {type: 'string'}, port: {type: 'string'}, cli: {type: 'string'}, dir: {type: 'string'}, 'dry-run': {type: 'boolean'},
     'api-base': {type: 'string'}, prefix: {type: 'string'}, models: {type: 'string'}, 'access-group': {type: 'string'},
     apply: {type: 'boolean'}, 'litellm-url': {type: 'string'}, yes: {type: 'boolean'}, instance: {type: 'string'}, runtime: {type: 'string'}, detach: {type: 'boolean', short: 'd'},
@@ -399,7 +419,10 @@ export async function main(argv: string[], platform: string = process.platform):
     for (const f of files) {
       if (join(import.meta.dir, f) === join(dir, f)) continue;
       if (dry) say(`copy  ${join(import.meta.dir, f)} → ${join(dir, f)}`);
-      else put(join(dir, f), readFileSync(join(import.meta.dir, f), 'utf8'));
+      else {
+        const source = readFileSync(join(import.meta.dir, f), 'utf8');
+        put(join(dir, f), f === 'cli.ts' ? source.replace(/^  const stamped = '__BRIDGE_REVISION__';$/m, `  const stamped = '${revision()}';`) : source);
+      }
     }
   };
   // Every local instance, the default one too, keeps its own Claude login beside its key.
@@ -484,7 +507,7 @@ export async function main(argv: string[], platform: string = process.platform):
       // Each instance builds from its own copy, so new code reaches it only when it is started again.
       copySource(dir, ['bridge.ts']);
       // What the next build of this image will run, which an already-running container does not yet.
-      put(join(dir, 'version'), VERSION + '\n');
+      put(join(dir, 'version'), buildVersion() + '\n');
       for (const [name, content] of Object.entries(dockerFiles({host, port, id: instance(serveName).id, user: `${uid}:${process.getgid?.() ?? 0}`}))) put(join(dir, name), content);
     }
     return {dir, keyFile, host, port, runtime, commit: () => locked(() => save(entry)), cli: entry.cli ?? c.defaults?.cli ?? 'claude', url: endpoint({BRIDGE_HOST: host, BRIDGE_PORT: port})};
@@ -492,6 +515,7 @@ export async function main(argv: string[], platform: string = process.platform):
 
   const [command, sub] = positionals;
   try {
+    if (flags.version || command === 'version') { say(`${NAME} ${buildVersion()}`); return 0; }
     if (flags.help || !command) { say(USAGE); return command || flags.help ? 0 : 2; }
 
     if (command === 'status') {
@@ -528,7 +552,7 @@ export async function main(argv: string[], platform: string = process.platform):
           const vfile = join(kind === 'systemd' ? SYSTEM_DIR : dir, 'version');
           const ver = existsSync(vfile) ? readFileSync(vfile, 'utf8').trim() : '';
           const up = kind === 'docker' ? `stop it, then "${NAME} serve --instance ${i.name ?? 'default'}"` : `"${NAME} service install${i.name ? ` --instance ${i.name}` : ''}"`;
-          say(ver ? `code:     ${ver}${ver === VERSION ? '' : ` — this CLI is ${VERSION}; run ${up} again to upgrade`}` : 'code:     version unknown (the copied code predates version stamps)');
+          say(ver ? `code:     ${ver}${ver === buildVersion() ? '' : ` — this CLI is ${buildVersion()}; run ${up} again to upgrade`}` : 'code:     version unknown (the copied code predates version stamps)');
         }
         all = await probe(config(dir)) && all;
         const cli = config(dir).BRIDGE_CLI ?? 'claude';
@@ -554,7 +578,7 @@ export async function main(argv: string[], platform: string = process.platform):
       const n = text('lines') ?? '10000';
       if (!/^\d+$/.test(n)) throw new Problem(`-n must be a number: ${n}`);
       const found = named === undefined ? installs() : [installed()];
-      const reports: Record<string, object> = {};
+      const reports: Record<string, ReturnType<typeof usageSummary> | {error: string}> = {};
       for (const {kind, dir, inst: i} of found) {
         const name = i.name ?? 'default';
         // Whatever holds the bridge's stdout is asked for its tail; a foreground serve writes to its
@@ -571,12 +595,7 @@ export async function main(argv: string[], platform: string = process.platform):
       if (format === 'json') { say(JSON.stringify(named === undefined ? reports : reports[serveName], null, 2)); return 0; }
       if (!Object.keys(reports).length) { say('no bridges installed here'); return 0; }
       for (const [name, r] of Object.entries(reports)) {
-        const s = r as any;
-        say(s.error ? `${name}: ${s.error}` : `${name}: ${s.requests} requests (${s.errors} failed), from the last ${n} log lines`);
-        for (const [model, m] of Object.entries(s.models ?? {}) as [string, ModelUsage][]) {
-          const u = m.utilization === undefined ? '' : `, utilization ${m.utilization}%`;
-          say(`  ${model}: ${m.requests} req, in ${m.in_tokens}, out ${m.out_tokens}, cache ${m.cache_read}+${m.cache_write}${u}`);
-        }
+        say('error' in r ? `${name}: ${r.error}` : usageText(name, r, n));
       }
       return 0;
     }
@@ -603,7 +622,7 @@ export async function main(argv: string[], platform: string = process.platform):
         // The CLI reports its working directory to the model, so it gets an empty one of its own.
         run(['install', '-d', '-o', inst.id, '-g', inst.id, '-m', '700', `${inst.home}/work`]);
         copySource(dir, ['bridge.ts', 'cli.ts']);
-        put(join(dir, 'version'), VERSION + '\n');
+        put(join(dir, 'version'), buildVersion() + '\n');
         // The service user cannot be expected to reach a Bun inside someone's home directory.
         if (process.execPath !== join(dir, 'bun')) run(['install', '-m', '755', process.execPath, join(dir, 'bun')]);
         put(join(dir, NAME), `#!/bin/sh\nexec ${dir}/bun ${dir}/cli.ts "$@"\n`, 0o755);
@@ -627,7 +646,7 @@ export async function main(argv: string[], platform: string = process.platform):
         unclaimed(dir);
         const conf = serviceConfig(dir, cli);
         copySource(dir, ['bridge.ts', 'cli.ts']);
-        put(join(dir, 'version'), VERSION + '\n');
+        put(join(dir, 'version'), buildVersion() + '\n');
         put(join(dir, NAME), `#!/bin/sh\nexec "${process.execPath}" ${dir}/cli.ts "$@"\n`, 0o755);
         put(join(dir, 'work/.keep'), '');
         writeConfig(dir, conf);
