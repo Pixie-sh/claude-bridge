@@ -6,8 +6,8 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {deflateRawSync} from 'node:zlib';
 let server: ReturnType<typeof bridge>, url: string, base: string, dir: string;
-function start(turnTimeout?: number) {
-  return bridge('test',[process.execPath,`${import.meta.dir}/fixtures/fake-cli.ts`,'--spawns',dir],turnTimeout,256*1024);
+function start(turnTimeout?: number, maxQueue?: number) {
+  return bridge('test',[process.execPath,`${import.meta.dir}/fixtures/fake-cli.ts`,'--spawns',dir],turnTimeout,256*1024,maxQueue);
 }
 async function serve(s: ReturnType<typeof bridge>) {
   s.listen(0,'127.0.0.1'); await once(s,'listening');
@@ -365,9 +365,9 @@ test('answers at the end of the message without waiting for the child to exit', 
   expect(Date.now() - started).toBeLessThan(3000);
 });
 test('a cancelled queued request never starts', async () => {
-  const slow = [post('slow'), post('slow')];
-  for (let i = 0; i < 100 && (await spawnCount()) < 2; i++) await Bun.sleep(10);
-  expect(await spawnCount()).toBe(2);
+  const slow = Array.from({length:16}, () => post('slow'));
+  for (let i = 0; i < 100 && (await spawnCount()) < 16; i++) await Bun.sleep(10);
+  expect(await spawnCount()).toBe(16);
   const queued = new AbortController();
   const waiting = fetch(url,{method:'POST',headers:{'x-api-key':'test'},signal:queued.signal,
     body:JSON.stringify({model:'haiku',max_tokens:32,messages:[{role:'user',content:'slow'}]})})
@@ -376,9 +376,18 @@ test('a cancelled queued request never starts', async () => {
   queued.abort();
   expect(await waiting).toBe('aborted');
   expect((await Promise.all(slow)).every(r => r.status === 200)).toBe(true);
-  expect(await spawnCount()).toBe(2);
+  expect(await spawnCount()).toBe(16);
 });
-test('two running and four waiting; seventh is busy', async () => {
-  const statuses = await Promise.all(Array.from({length:7},async () => (await post('slow')).status));
-  expect(statuses.sort((a,b) => a-b)).toEqual([200,200,200,200,200,200,429]);
+test('16 running and 32 waiting; 49th is busy', async () => {
+  const statuses = await Promise.all(Array.from({length:49},async () => (await post('slow')).status));
+  expect(statuses.sort((a,b) => a-b)).toEqual([...Array(48).fill(200),429]);
+});
+test('configured queue admits a burst of 24 and rejects the 25th', async () => {
+  server.close();
+  server = start(undefined, 8); url = `${await serve(server)}/v1/messages`;
+  const replies = await Promise.all(Array.from({length:25}, () => post('slow')));
+  expect(replies.filter(r => r.status === 200)).toHaveLength(24);
+  const busy = replies.find(r => r.status === 429)!;
+  expect(busy.headers.get('retry-after')).toBe('1');
+  expect(await busy.json()).toMatchObject({error:{message:'Bridge busy'}});
 });

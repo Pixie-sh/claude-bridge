@@ -24,7 +24,7 @@ The bridge is a single shared secret in front of a quota-spending process. Its o
   as the model asks for one.
 - The per-turn tool endpoint (`/mcp/<random UUID>`) only lists that turn's tool definitions, and
   stops existing when the turn ends.
-- Concurrency is capped (2 active, 4 queued) so one caller cannot queue unbounded children.
+- Concurrency is capped (16 active, up to 32 queued) so one caller cannot queue unbounded children.
 - No prompt, response body, key or environment value is written to logs. Logs carry model, HTTP
   status, an abort flag, timings and a fixed failure reason (a parser state or exit code), plus a quota status string when the CLI reports a notice that is neither
   `allowed` nor `rejected`.

@@ -95,9 +95,9 @@ req "tool call nobody offered" 502 nontext ""
 req "CLI reports a failed request" 502 error_result ""
 printf '        body: '; show
 
-echo; echo "capacity (free): two active, four queued, seventh busy"
+echo; echo "capacity (free): 16 active, 32 queued, 49th busy"
 CPIDS=()
-for i in $(seq 7); do
+for i in $(seq 49); do
   curl -s --max-time 20 -o /dev/null -w '%{http_code}\n' -X POST "$URL/v1/messages" \
     -H "x-api-key: $BRIDGE_SECRET" -H 'content-type: application/json' \
     -d '{"model":"haiku","max_tokens":32,"messages":[{"role":"user","content":"slow"}]}' >"$DIR/$i" &
@@ -106,10 +106,10 @@ done
 # Wait on the curls only — a bare `wait` would also wait for the server, which never exits.
 for p in "${CPIDS[@]}"; do wait "$p"; done
 echo "  statuses: $(cat "$DIR"/* | sort | uniq -c | tr '\n' ' ')"
-if [ "$(cat "$DIR"/* | sort | tr -d '\n')" = "200200200200200200429" ]; then
-  printf '  ok    %-44s %s\n' "6 accepted, 1 busy" "as expected"
+if [ "$(cat "$DIR"/* | sort | tr -d '\n')" = "$(printf '200%.0s' {1..48})429" ]; then
+  printf '  ok    %-44s %s\n' "48 accepted, 1 busy" "as expected"
 else
-  printf '  FAIL  %-44s\n' "expected six 200s and one 429"; FAILED=$((FAILED+1))
+  printf '  FAIL  %-44s\n' "expected 48 responses with status 200 and one 429"; FAILED=$((FAILED+1))
 fi
 
 echo; echo "quota behavior (free, kept last: a rejection cools down the whole process)"

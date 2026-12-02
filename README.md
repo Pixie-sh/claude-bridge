@@ -63,6 +63,7 @@ use those credits without prompting. Check your account's usage settings before 
 | `BRIDGE_SECRET` | — (required) | Shared key callers send in `x-api-key`. Must not start with `sk-ant-oat` (that prefix is treated as an OAuth bearer by upstream tooling and tends to get mishandled). |
 | `BRIDGE_HOST` | `127.0.0.1` | Bind address. Keep it loopback unless something in front of it authenticates. |
 | `BRIDGE_PORT` | `8787` | Bind port. |
+| `BRIDGE_MAX_QUEUE` | `32` | Waiting requests per instance (`0` to `32`); up to 16 turns run at a time. |
 | `BRIDGE_EMPTY_SYSTEM` | off | Send an empty system prompt when the client omits one. Intended to cut prompt-cache tokens for workloads that don't want the CLI's default prompt; the saving is unmeasured. |
 
 | `BRIDGE_CLI` | `claude` | Command used for each turn, split on spaces. Intended for rehearsing against a stand-in (see `./smoke.sh`) — pointing it at something else is how you test, not how you run in production. |
@@ -134,8 +135,11 @@ Messages SSE events or returned as one JSON message. Thinking blocks are relayed
 killed right after, because a CLI left running starts further requests on its own: it tries to
 run the tool, or asks again when a reply was cut at `max_tokens`.
 
-Two children run at a time and four requests may wait; anything past that gets `429` with
-`Retry-After: 1`. Before SSE headers, failures use real HTTP statuses (`400` invalid input,
+Up to 16 children run at a time and 32 requests may wait by default; anything past that gets
+`429 Bridge busy` with `Retry-After: 1`. An idle instance can admit a burst of 48.
+A deeper queue does not increase throughput: long turns can make callers time out while waiting.
+For sustained agent workloads, limit concurrent calls to 16 per instance.
+Before SSE headers, failures use real HTTP statuses (`400` invalid input,
 `401` wrong key, `404` unknown route, `413` body over 32 MiB, `429` busy or cooled down, `502`
 failed or incomplete CLI response, `504` child deadline passed). When the CLI itself reports a
 failed request, such as an unknown model id, its error line is the `502` message. After headers the status stays `200` and

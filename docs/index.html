@@ -210,7 +210,7 @@ footer { border-top: 1px solid var(--r); box-shadow: 0 -2px 0 -1px var(--b); pad
     <div class="points">
       <div><h3>The Messages wire format</h3><p>Streaming SSE or a single JSON reply, text and images, thinking, <code>effort</code>, <code>max_tokens</code>, and real HTTP statuses before headers.</p></div>
       <div><h3>Your tools, never run</h3><p>Client tools reach the model through a per-turn MCP endpoint. The reply ends at the tool call, with <code>stop_reason: "tool_use"</code>; your client runs it.</p></div>
-      <div><h3>Bounded by design</h3><p>Two turns run and four wait; the rest get <code>429</code>. A 600 s deadline, a body cap, and a group kill that takes the CLI's descendants with it.</p></div>
+      <div><h3>Bounded by design</h3><p>Up to 16 turns run and 32 wait by default; the rest get <code>429</code>. A 600 s deadline, a body cap, and a group kill that takes the CLI's descendants with it.</p></div>
       <div><h3>Quota aware</h3><p>A <code>rejected</code> quota notice cools admission down until its reset, capped at one hour, so callers back off instead of burning retries.</p></div>
       <div><h3>Nothing leaks to the child</h3><p>The CLI gets an allowlisted environment: no bridge key, no API keys, no provider overrides. System prompts travel in a private temporary file.</p></div>
       <div><h3>A gateway in minutes</h3><p><code>claude-bridge ai-gateway litellm</code> prints the LiteLLM model list, or adds the missing models to a running proxy with <code>--apply</code>.</p></div>

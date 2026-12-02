@@ -314,8 +314,9 @@ function sse(res: ServerResponse, event: any) {
   if (!res.headersSent) res.writeHead(200, {'content-type':'text/event-stream','cache-control':'no-cache'});
   return res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
 }
-export function bridge(secret: string, cli = ['claude'], turnTimeout = 600_000, maxBody = 32 * 1024 * 1024) {
+export function bridge(secret: string, cli = ['claude'], turnTimeout = 600_000, maxBody = 32 * 1024 * 1024, maxQueue = 32) {
   if (!secret || secret.startsWith('sk-ant-oat')) throw new Error('Set BRIDGE_SECRET to a non-OAuth shared secret');
+  if (!Number.isInteger(maxQueue) || maxQueue < 0 || maxQueue > 32) throw new Error('BRIDGE_MAX_QUEUE must be an integer from 0 to 32');
   let active = 0, reset = 0;
   const queue = new Set<() => void>();
   // Tools offered to each running child, keyed by the unguessable path token of its MCP endpoint.
@@ -363,8 +364,8 @@ export function bridge(secret: string, cli = ['claude'], turnTimeout = 600_000, 
       if (!timingSafeEqual(digest(String(req.headers['x-api-key'] ?? '')), digest(secret))) throw new Failure(401, 'Invalid bridge key');
       const b = parse(await read(req)); model = b.model;
       checkQuota();
-      if (active >= 2) {
-        if (queue.size >= 4) throw new Failure(429, 'Bridge busy', 1);
+      if (active >= 16) {
+        if (queue.size >= maxQueue) throw new Failure(429, 'Bridge busy', 1);
         await new Promise<void>((resolve, reject) => {
           const cancel = () => { queue.delete(wake); reject(new Error('Disconnected')); };
           const wake = () => { abort.signal.removeEventListener('abort', cancel); resolve(); };
@@ -495,7 +496,9 @@ export function bridge(secret: string, cli = ['claude'], turnTimeout = 600_000, 
   });
 }
 if (import.meta.main) {
-  const server = bridge(process.env.BRIDGE_SECRET ?? '', process.env.BRIDGE_CLI?.split(' '));
+  const maxQueue = process.env.BRIDGE_MAX_QUEUE?.trim();
+  const server = bridge(process.env.BRIDGE_SECRET ?? '', process.env.BRIDGE_CLI?.split(' '), undefined, undefined,
+    maxQueue === undefined ? undefined : Number(maxQueue || NaN));
   server.on('error', e => { console.error(`bridge: ${e.message}`); process.exit(1); });
   // Tells a parent that asked (claude-bridge serve) that the address is bound; nobody else is listening for it.
   server.listen(Number(process.env.BRIDGE_PORT ?? 8787), process.env.BRIDGE_HOST ?? '127.0.0.1', () => process.send?.('listening'));
