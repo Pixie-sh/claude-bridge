@@ -201,8 +201,10 @@ test('install.sh installs a release only when its checksums match', async () => 
   const sums = async () => (await Promise.all(['bridge.ts','cli.ts'].map(async f =>
     `${createHash('sha256').update(await readFile(join(release,f))).digest('hex')}  ${f}\n`))).join('');
   await writeFile(join(release,'SHA256SUMS'), await sums());
+  // The bridge release test doesn't need a real Claude installation (including on CI).
+  await writeFile(join(release,'claude'),'#!/bin/sh\nexit 1\n',{mode:0o755});
   const install = (...args: string[]) => spawnSync('sh',[join(repo,'docs/install.sh'),...args],{encoding:'utf8',
-    env:{PATH:process.env.PATH, HOME:home, CLAUDE_BRIDGE_URL:`file://${release}`}});
+    env:{PATH:`${release}:${process.env.PATH}`, HOME:home, CLAUDE_BRIDGE_URL:`file://${release}`}});
   try {
     const dry = install('--dry-run');
     expect(dry.status).toBe(0);
@@ -210,6 +212,10 @@ test('install.sh installs a release only when its checksums match', async () => 
     const done = install();
     expect(done.status).toBe(0);
     const command = join(home,'.local/bin/claude-bridge');
+    const profile = await readFile(join(home,'.profile'),'utf8');
+    expect(install().status).toBe(0);
+    expect(await readFile(join(home,'.profile'),'utf8')).toBe(profile);
+    expect(spawnSync('sh',['-c','. "$HOME/.profile"; command -v claude-bridge'],{encoding:'utf8',env:{HOME:home,PATH:'/usr/bin:/bin'}}).stdout.trim()).toBe(command);
     expect(spawnSync(command,['--help'],{encoding:'utf8'}).stdout).toContain('service install');
     await writeFile(join(release,'cli.ts'),'tampered');
     const bad = install();
@@ -218,6 +224,24 @@ test('install.sh installs a release only when its checksums match', async () => 
     await writeFile(join(release,'SHA256SUMS'), (await sums()).split('\n')[0] + '\n');
     expect(install().stderr).toContain('does not list cli.ts');
   } finally { await rm(release,{recursive:true,force:true}); await rm(home,{recursive:true,force:true}); }
+});
+test('dependency installation needs terminal consent; preview and piped yes install nothing', async () => {
+  const dir = await temp(), script = join(import.meta.dir,'docs/install.sh');
+  try {
+    await writeFile(join(dir,'uname'),'#!/bin/sh\necho Darwin\n',{mode:0o755});
+    await writeFile(join(dir,'brew'),'#!/bin/sh\necho UNEXPECTED_INSTALL >&2; exit 1\n',{mode:0o755});
+    const run = async (...args: string[]) => {
+      const p = Bun.spawn(['/bin/sh',script,...args],{detached:true,stdin:new Blob(['yes\n']),stdout:'pipe',stderr:'pipe',env:{HOME:dir,PATH:dir}});
+      return {status:await p.exited, stdout:await new Response(p.stdout).text(), stderr:await new Response(p.stderr).text()};
+    };
+    const dry = await run('--dry-run');
+    expect(dry.status).toBe(0);
+    expect(dry.stdout).toContain('brew install --cask claude-code');
+    const unattended = await run();
+    expect(unattended.status).toBe(1);
+    expect(unattended.stderr).toContain('No terminal');
+    expect(unattended.stderr).not.toContain('UNEXPECTED_INSTALL');
+  } finally { await rm(dir,{recursive:true,force:true}); }
 });
 test('a named bridge gets its own user, unit, settings and container', async () => {
   const unit = systemdUnit({dir:'/opt/claude-bridge',cli:'/usr/local/bin/claude',inst:instance('b')});
@@ -307,6 +331,23 @@ test('auth signs an instance in to its own login folder and never prints the ema
     expect(st.out).toContain('claude-bridge-b: logged in (claude.ai, max)');
     expect(st.out).not.toContain('secret@');
     expect(await readFile(join(home,'calls'),'utf8')).toBe(`auth login --claudeai ${login}\nauth status ${login}\n`);
+    // A login is only a login: no port is claimed and no key is made.
+    expect(await readdir(join(home,'.config/claude-bridge'))).toEqual(['b']);
+    expect(await readdir(join(home,'.config/claude-bridge/b'))).toEqual(['login']);
+    // So a service can take the name, and takes the login with it. An instance an earlier CLI
+    // registered at login keeps its key and port the same way.
+    const fresh = await cli(['service','install','--dry-run','--instance','b','--cli','/usr/local/bin/claude'],'linux');
+    expect(fresh.code).toBe(0);
+    expect(fresh.out).toContain(`run   mv ${login} /var/lib/claude-bridge-b/login`);
+    expect(fresh.out).toContain('Environment=CLAUDE_CONFIG_DIR=/var/lib/claude-bridge-b/login\n');
+    await writeFile(join(home,'.config/claude-bridge/config.json'),JSON.stringify({instances:{b:{port:8799}}}));
+    await writeFile(join(home,'.config/claude-bridge/b/bridge.env'),'BRIDGE_SECRET=kept\n');
+    const old = await cli(['service','install','--dry-run','--instance','b','--cli','/usr/local/bin/claude'],'linux');
+    expect(old.code).toBe(0);
+    expect(old.out).toContain('BRIDGE_PORT=8799');
+    expect(old.out).toContain('write /opt/claude-bridge/instances/b/bridge.env (mode 600)');
+    expect(old.out).toContain('"instances": {}');
+    expect(old.out).not.toContain('kept');
     expect((await cli(['auth','nope'])).code).toBe(1);
   } finally { process.env.HOME = old; process.env.XDG_CONFIG_HOME = oldXdg; await rm(home,{recursive:true,force:true}); }
 });
@@ -386,8 +427,8 @@ test('a start that fails saves nothing, and a served instance refuses a second s
     const second = serve('--instance','a','--port',String(held));
     expect(await second.exited).toBe(1);
     expect(await new Response(second.stderr).text()).toContain('already being served');
-    const changed = Bun.spawnSync([process.execPath, join(repo,'cli.ts'),'auth','status','--instance','a','--port',String(held)],{env});
-    expect(changed.stderr.toString()).toContain('stop it before changing its settings');
+    // A login check changes no settings, whatever flags it is given.
+    Bun.spawnSync([process.execPath, join(repo,'cli.ts'),'auth','status','--instance','a','--port',String(held)],{env});
     expect(await saved()).toEqual({a:{port,cli:fake}});
     expect(await health(port)).toBe('ok');
     a.kill('SIGTERM'); await a.exited;

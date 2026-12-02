@@ -137,7 +137,7 @@ export function endpoint(conf: Record<string,string>) {
   return `http://${bracket(host === '0.0.0.0' ? '127.0.0.1' : host === '::' ? '::1' : host)}:${conf.BRIDGE_PORT || '8787'}`;
 }
 
-export function systemdUnit(o: {dir: string, cli: string, inst?: Instance}) {
+export function systemdUnit(o: {dir: string, cli: string, inst?: Instance, login?: boolean}) {
   const i = o.inst ?? instance();
   // Home directories are hidden from the service unless the CLI itself was installed in one.
   const inHome = /^\/(home|root|run\/user)\//.test(o.cli);
@@ -150,7 +150,7 @@ Wants=network-online.target
 User=${i.id}
 WorkingDirectory=${i.home}/work
 Environment=HOME=${i.home}
-Environment=PATH=${dirname(o.cli)}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+${o.login ? `Environment=CLAUDE_CONFIG_DIR=${i.home}/login\n` : ''}Environment=PATH=${dirname(o.cli)}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 EnvironmentFile=${i.conf}/bridge.conf
 EnvironmentFile=${i.conf}/bridge.env
 ExecStart=${o.dir}/bun ${o.dir}/bridge.ts
@@ -397,11 +397,11 @@ export async function main(argv: string[], platform: string = process.platform):
   const claimed = (f: Install) => String(Number(config(f.dir).BRIDGE_PORT || 8787));
   // A service's settings, checked in full and writing nothing, so an install that will be refused
   // is refused before it has created or replaced anything.
-  const serviceConfig = (dir: string, cli: string) => {
-    const old = config(dir);
+  const serviceConfig = (dir: string, cli: string, adopted?: string) => {
+    const old = {...(adopted ? config(adopted) : {}), ...config(dir)};
     const conf: Record<string,string> = {BRIDGE_HOST: plain('--host', text('host') ?? old.BRIDGE_HOST ?? '127.0.0.1'), BRIDGE_PORT: portOf(text('port') ?? old.BRIDGE_PORT ?? '8787'), BRIDGE_CLI: plain('--cli', cli)};
     // Checked against the files, not the sockets, so a bridge that is down still keeps its port.
-    const clash = installs().find(f => f.dir !== dir && claimed(f) === conf.BRIDGE_PORT);
+    const clash = installs().find(f => f.dir !== dir && f.dir !== adopted && claimed(f) === conf.BRIDGE_PORT);
     if (clash) throw new Problem(`Port ${conf.BRIDGE_PORT} is already used by ${clash.inst.id}; pass another --port.`);
     return conf;
   };
@@ -427,6 +427,8 @@ export async function main(argv: string[], platform: string = process.platform):
   };
   // Every local instance, the default one too, keeps its own Claude login beside its key.
   const serveEnv = (dir: string): NodeJS.ProcessEnv => ({...process.env, CLAUDE_CONFIG_DIR: join(dir, 'login')});
+  // A service that took over a login made with `auth` keeps it in login/ under its own home.
+  const asService = (i: Instance) => ['runuser', '-u', i.id, '--', 'env', `HOME=${i.home}`, ...(existsSync(`${i.home}/login`) ? [`CLAUDE_CONFIG_DIR=${i.home}/login`] : [])];
   const compose = (dir: string) => ['docker', 'compose', '-f', join(dir, 'compose.yaml')];
   const restart = ({kind, dir, inst: i}: Install) => {
     if (kind === 'systemd') run(['systemctl', 'restart', i.id]);
@@ -436,8 +438,9 @@ export async function main(argv: string[], platform: string = process.platform):
     else say(`Stop and start "${NAME} serve --instance ${i.name}" to pick this up.`);
   };
   // Registers the instance in config.json and prepares its directory: key, login/ and work/, and
-  // for the docker runtime the files its image is built from. `auth` saves the settings at once;
-  // `serve` saves them through commit(), once the bridge is up, so a failed start changes nothing.
+  // for the docker runtime the files its image is built from. `serve` saves the settings through
+  // commit(), once the bridge is up, so a failed start changes nothing. `auth` comes here only for
+  // the docker runtime, whose image it needs; a local login claims no port and no key.
   const cfgFile = () => join(configRoot(), 'config.json');
   const locked = <T>(work: () => T): T => {
     const lock = `${cfgFile()}.lock`;
@@ -559,7 +562,7 @@ export async function main(argv: string[], platform: string = process.platform):
         // Asked as the user the bridge runs as, since the login belongs to that user.
         const cmd = kind === 'docker' ? ['docker', 'exec', i.id, 'claude', 'auth', 'status']
           : kind === 'launchd' || kind === 'local' ? [cli, 'auth', 'status']
-          : uid === 0 ? ['runuser', '-u', i.id, '--', 'env', `HOME=${i.home}`, cli, 'auth', 'status'] : undefined;
+          : uid === 0 ? [...asService(i), cli, 'auth', 'status'] : undefined;
         let login = `not checked: the login belongs to the ${i.id} user, run status as root`;
         if (cmd) {
           // Only these three fields are shown; the same output carries the account's email address.
@@ -615,8 +618,14 @@ export async function main(argv: string[], platform: string = process.platform):
       if (platform === 'linux') {
         if (!dry && uid !== 0) throw new Problem(`A system service is installed as root:\n  sudo "$(command -v bun)" ${join(import.meta.dir, 'cli.ts')} service install --cli "$(command -v claude)"\nAdd --dry-run to see every file and command first.`);
         const dir = SYSTEM_DIR, cli = claudePath(inst.conf);
-        unclaimed(inst.conf);
-        const conf = serviceConfig(inst.conf, cli);
+        // A login made with `auth` before the service existed, and a stopped `serve` instance of
+        // this name with its key and port, become the service's: one name stays one bridge.
+        const local = join(configRoot(), serveName), login = `${inst.home}/login`;
+        const adopt = !existsSync(`${UNITS}/${inst.id}.service`) && !existsSync(login) && existsSync(join(local, 'login'))
+          && readServeConfig().instances?.[serveName]?.runtime !== 'docker';
+        if (adopt && running(local)) throw new Problem(`${serveName} is being served; stop it before installing it as a service.`);
+        if (!adopt) unclaimed(inst.conf);
+        const conf = serviceConfig(inst.conf, cli, adopt ? local : undefined);
         // Each bridge has its own user, so each Claude login stays in its own home.
         if (!ask(['id', '-u', inst.id]).ok) run(['useradd', '--system', '--create-home', '--home-dir', inst.home, '--shell', '/usr/sbin/nologin', inst.id]);
         // The CLI reports its working directory to the model, so it gets an empty one of its own.
@@ -627,8 +636,20 @@ export async function main(argv: string[], platform: string = process.platform):
         if (process.execPath !== join(dir, 'bun')) run(['install', '-m', '755', process.execPath, join(dir, 'bun')]);
         put(join(dir, NAME), `#!/bin/sh\nexec ${dir}/bun ${dir}/cli.ts "$@"\n`, 0o755);
         run(['ln', '-sfn', join(dir, NAME), `/usr/local/bin/${NAME}`]);
+        if (adopt) {
+          const key = join(local, 'bridge.env');
+          if (existsSync(key) && !existsSync(join(inst.conf, 'bridge.env'))) put(join(inst.conf, 'bridge.env'), readFileSync(key), 0o600, true);
+          run(['mv', join(local, 'login'), login]); run(['chown', '-R', `${inst.id}:${inst.id}`, login]);
+          locked(() => {
+            const c = readServeConfig();
+            if (!c.instances?.[serveName]) return;
+            const {[serveName]: _, ...rest} = c.instances;
+            put(cfgFile(), JSON.stringify({...c, instances: rest}, null, 2) + '\n');
+          });
+          run(['rm', '-rf', local]);
+        }
         writeConfig(inst.conf, conf);
-        put(`${UNITS}/${inst.id}.service`, systemdUnit({dir, cli, inst}));
+        put(`${UNITS}/${inst.id}.service`, systemdUnit({dir, cli, inst, login: adopt || existsSync(login)}));
         // Only this bridge restarts; others keep the old bridge.ts until they are restarted.
         run(['systemctl', 'daemon-reload']); run(['systemctl', 'enable', inst.id]); run(['systemctl', 'restart', inst.id]);
         if (/^\/(home|root|run\/user)\//.test(cli)) say(`\nNote: ${cli} is inside a home directory. The ${inst.id} user must be able to run it, and the service is left able to see home directories for that reason.`);
@@ -662,13 +683,16 @@ export async function main(argv: string[], platform: string = process.platform):
     if (command === 'auth') {
       const action = sub ?? 'login';
       if (!['login', 'logout', 'status'].includes(action)) throw new Problem(`usage: ${NAME} auth [login | logout | status] [--instance <id>]`);
-      // A system service is signed in as its own user. Any other instance lives in the config
-      // directory and is set up here if new, so it can be signed in before its first start.
+      // A system service is signed in as its own user. Any other login lives in the config
+      // directory and is only a login: it claims no port and no key, so `serve` or
+      // `service install` can take the name afterwards. Only docker needs its files set up first.
       const found = lookup(), service = found && managed(found) ? found : undefined;
-      const s = service ? undefined : setup(false);
-      const kind: Kind = service?.kind ?? (s!.runtime === 'docker' ? 'docker' : 'local');
-      const i = service?.inst ?? instance(serveName), dir = service?.dir ?? s!.dir;
-      const cli = s?.cli ?? text('cli') ?? config(dir).BRIDGE_CLI ?? 'claude';
+      const docker = !service && (text('runtime') ?? readServeConfig().instances?.[serveName]?.runtime) === 'docker';
+      const s = docker ? setup(false) : undefined;
+      const kind: Kind = service?.kind ?? (docker ? 'docker' : 'local');
+      const i = service?.inst ?? instance(serveName), dir = service?.dir ?? join(configRoot(), serveName);
+      const cli = text('cli') ?? s?.cli ?? config(dir).BRIDGE_CLI ?? 'claude';
+      if (kind === 'local' && action === 'login' && !dry) mkdirSync(join(dir, 'login'), {recursive: true, mode: 0o700});
       const args = ['auth', action, ...(action === 'login' ? ['--claudeai'] : [])];
       if (kind === 'systemd' && uid !== 0 && !dry) throw new Problem(`The login belongs to the ${i.id} user: run this as root.`);
       const env = kind === 'local' ? serveEnv(dir) : undefined;
@@ -676,7 +700,7 @@ export async function main(argv: string[], platform: string = process.platform):
       if (kind === 'docker' && !service) run([...compose(dir), 'build']);
       const cmd = service?.legacy ? ['docker', 'exec', ...(action === 'status' ? [] : ['-it']), i.id, 'claude', ...args]
         : kind === 'docker' ? [...compose(dir), 'run', '--rm', '--no-deps', ...(action === 'status' ? ['-T'] : []), 'bridge', 'claude', ...args]
-        : kind === 'systemd' ? ['runuser', '-u', i.id, '--', 'env', `HOME=${i.home}`, cli, ...args]
+        : kind === 'systemd' ? [...asService(i), cli, ...args]
         : [...cli.split(' '), ...args];
       if (action !== 'status' || dry) { run(cmd, false, env); return 0; }
       // Only these three fields are shown; the same output carries the account's email address.
