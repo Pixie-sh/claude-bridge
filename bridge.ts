@@ -4,13 +4,45 @@ import { createInterface } from 'node:readline';
 import { once } from 'node:events';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { writeFile, rm } from 'node:fs/promises';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, posix } from 'node:path';
+import { dirname, join, posix } from 'node:path';
 import { inflateRawSync } from 'node:zlib';
 
 const models = new Map(['opus', 'sonnet', 'haiku', 'fable'].flatMap(m => [[m, m], [`claude-${m}`, m]] as [string,string][]));
 class Failure extends Error {
-  constructor(readonly status: number, message: string, readonly retry = 0) { super(message); }
+  // failover: another account could still answer this turn (a rate limit, a failed login).
+  constructor(readonly status: number, message: string, readonly retry = 0, readonly failover = false) { super(message); }
+}
+// One Claude account the bridge can run turns on: a login directory, or a long-lived token from
+// `claude setup-token` kept in a file of its own (its directory is then the CLI's config dir).
+export type Account = {id: string, config?: string, token?: string};
+const DAY = 86_400_000;
+// The instance's own login is account "default"; more sit beside it in accounts/<id>/, holding
+// either login/ or token. Read at start: a new account is picked up on restart.
+export function accounts(env: NodeJS.ProcessEnv = process.env): Account[] {
+  const found: Account[] = [{id:'default', config:env.CLAUDE_CONFIG_DIR}];
+  // Beside login/, or in the home of a bridge that uses the CLI's own default login.
+  const dir = env.BRIDGE_ACCOUNTS_DIR || join(env.CLAUDE_CONFIG_DIR ? dirname(env.CLAUDE_CONFIG_DIR) : env.HOME ?? '.', 'accounts');
+  let ids: string[] = [];
+  try { if (dir) ids = readdirSync(dir).sort(); } catch { /* no accounts directory: only the default login */ }
+  for (const id of ids) {
+    if (id === 'default' || !/^[a-z0-9][a-z0-9-]{0,31}$/.test(id)) continue;
+    const d = join(dir!, id);
+    found.push(existsSync(join(d, 'token')) ? {id, config:d, token:join(d, 'token')} : {id, config:join(d, 'login')});
+  }
+  return found;
+}
+const credentials = (a: Account) => a.token ?? join(a.config ?? join(process.env.HOME ?? '', '.claude'), '.credentials.json');
+// Changes when the account is signed in again, which is what brings a failed login back.
+const stamp = (a: Account) => { try { return statSync(credentials(a)).mtimeMs; } catch { return 0; } };
+// When the account needs a person to sign in again. A login says so itself; a token does not, so
+// it is counted from the day it was saved.
+// ponytail: token lifetime is an estimate (setup-token documents about a year); store the real one if Anthropic exposes it.
+export function expiresAt(a: Account): number | undefined {
+  if (a.token) { const t = stamp(a); return t ? t + 365 * DAY : undefined; }
+  try { const v = Number(JSON.parse(readFileSync(credentials(a), 'utf8')).claudeAiOauth?.refreshTokenExpiresAt); return v > 0 ? v : undefined; }
+  catch { return undefined; }
 }
 // Compared as fixed-length digests so neither the length nor a prefix of the key is observable in timing.
 const digest = (value: string) => createHash('sha256').update(value).digest();
@@ -314,17 +346,33 @@ function sse(res: ServerResponse, event: any) {
   if (!res.headersSent) res.writeHead(200, {'content-type':'text/event-stream','cache-control':'no-cache'});
   return res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
 }
-export function bridge(secret: string, cli = ['claude'], turnTimeout = 600_000, maxBody = 32 * 1024 * 1024, maxQueue = 32) {
+export function bridge(secret: string, cli = ['claude'], turnTimeout = 600_000, maxBody = 32 * 1024 * 1024, maxQueue = 32, logins: Account[] = [{id:'default', config:process.env.CLAUDE_CONFIG_DIR}]) {
   if (!secret || secret.startsWith('sk-ant-oat')) throw new Error('Set BRIDGE_SECRET to a non-OAuth shared secret');
   if (!Number.isInteger(maxQueue) || maxQueue < 0 || maxQueue > 32) throw new Error('BRIDGE_MAX_QUEUE must be an integer from 0 to 32');
-  let active = 0, reset = 0;
+  let active = 0, rotation = 0;
   const queue = new Set<() => void>();
   // Tools offered to each running child, keyed by the unguessable path token of its MCP endpoint.
   const offered = new Map<string, Block[]>();
-  const checkQuota = () => {
-    const retry = Math.ceil((reset - Date.now()) / 1000);
-    if (retry > 0) throw new Failure(429, 'Subscription rate limited', retry);
+  // Each account keeps its own quota cooldown, failed-login mark and count of running turns.
+  type Pooled = Account & {reset: number, active: number, broken?: number, warned: number};
+  const pool: Pooled[] = logins.map(a => ({...a, reset:0, active:0, warned:0}));
+  const usable = (a: Pooled) => a.reset <= Date.now() && (a.broken === undefined || stamp(a) !== a.broken);
+  // The usable account with the fewest running turns; ties go round in turn.
+  const pick = (tried: Set<string>) => {
+    const start = rotation++;
+    let best: Pooled | undefined;
+    for (let i = 0; i < pool.length; i++) {
+      const a = pool[(start + i) % pool.length];
+      if (!tried.has(a.id) && usable(a) && (!best || a.active < best.active)) best = a;
+    }
+    return best;
   };
+  // No account left: a rate limit says when to come back, the earliest reset of them all.
+  const exhausted = (failed?: Failure) => {
+    const retry = Math.ceil((Math.min(...pool.map(a => a.reset > Date.now() ? a.reset : Infinity)) - Date.now()) / 1000);
+    return Number.isFinite(retry) && retry > 0 ? new Failure(429, 'Subscription rate limited', retry) : failed ?? new Failure(503, 'No usable Claude login');
+  };
+  const ready = () => { if (!pool.some(usable)) throw exhausted(); };
   const read = async (req: IncomingMessage) => {
     const chunks: Buffer[] = []; let size = 0;
     for await (const chunk of req) {
@@ -349,7 +397,7 @@ export function bridge(secret: string, cli = ['claude'], turnTimeout = 600_000, 
   return createServer(async (req, res) => {
     let acquired = false, timedOut = false, model: string | undefined, reason: string | undefined, first = 0, answered = false;
     // What "claude-bridge usage" reads back out of the log: the CLI's token counts and the last quota utilization seen.
-    let usage: Record<string, number> | undefined, util: number | undefined;
+    let usage: Record<string, number> | undefined, util: number | undefined, used: string | undefined, failed: Failure | undefined;
     const started = Date.now();
     const abort = new AbortController();
     // The socket also closes after a finished reply, while the child is still being reaped; that is not an abort.
@@ -363,7 +411,7 @@ export function bridge(secret: string, cli = ['claude'], turnTimeout = 600_000, 
       if (path !== '/v1/messages' || req.method !== 'POST') throw new Failure(404, 'Not found');
       if (!timingSafeEqual(digest(String(req.headers['x-api-key'] ?? '')), digest(secret))) throw new Failure(401, 'Invalid bridge key');
       const b = parse(await read(req)); model = b.model;
-      checkQuota();
+      ready();
       if (active >= 16) {
         if (queue.size >= maxQueue) throw new Failure(429, 'Bridge busy', 1);
         await new Promise<void>((resolve, reject) => {
@@ -373,112 +421,139 @@ export function bridge(secret: string, cli = ['claude'], turnTimeout = 600_000, 
         });
         // A finishing turn hands its slot straight to the waiter, so no newcomer can slip in between.
       } else active++;
-      acquired = true; checkQuota(); abort.signal.throwIfAborted();
-      const system = b.system ?? (process.env.BRIDGE_EMPTY_SYSTEM === '1' ? '' : undefined);
-      // A system prompt can be far longer than one argument may be, so it travels in a private file.
-      const token = `/mcp/${randomUUID()}`, file = join(tmpdir(), `bridge-${randomUUID()}`);
-      const host = req.socket.localAddress?.includes(':') ? `[${req.socket.localAddress}]` : req.socket.localAddress;
-      const args: string[] = ['-p','--model',model,'--input-format','stream-json','--output-format','stream-json','--include-partial-messages','--verbose','--tools','','--no-session-persistence','--strict-mcp-config',
-        // No settings sources and no auto-memory: the isolation of --safe-mode, which would also drop the MCP server carrying the client's tools.
-        '--setting-sources','','--settings','{"autoMemoryEnabled":false}','--exclude-dynamic-system-prompt-sections','--permission-prompts','none',
-        ...b.thinking, ...(b.effort ? ['--effort',b.effort] : []),
-        ...(system === undefined ? [] : system ? ['--system-prompt-file',file] : ['--system-prompt','']),
-        ...(b.tools.length ? ['--mcp-config',JSON.stringify({mcpServers:{bridge:{type:'http',url:`http://${host}:${req.socket.localPort}${token}`}}})] : [])];
-      const env: NodeJS.ProcessEnv = { PATH:process.env.PATH, HOME:process.env.HOME, USER:process.env.USER, CLAUDE_CONFIG_DIR:process.env.CLAUDE_CONFIG_DIR, CLAUDE_CODE_MAX_OUTPUT_TOKENS:String(b.max),
-        // Deferred tool loading would hide the client's tools behind a search tool it never asked for.
-        ENABLE_TOOL_SEARCH:'false', ENABLE_CLAUDEAI_MCP_SERVERS:'0' };
-      let reap = async () => {};
-      try {
-        if (system) await writeFile(file, system, {mode:0o600});
-        if (b.tools.length) offered.set(token, b.tools);
-        const child = spawn(cli[0], [...cli.slice(1), ...args], {stdio:['pipe','pipe','ignore'], env, detached:true});
-        const lines = createInterface({input:child.stdout});
-        // Closing the reader is what ends the turn when stdout never closes: a failed spawn leaves it
-        // open, and so does a descendant that inherited the pipe and outlived the direct child.
-        const exited = new Promise<number|null>(resolve => {
-          child.once('error', () => { lines.close(); resolve(null); });
-          child.once('exit', resolve); child.once('close', resolve);
-        });
-        // The child leads its own process group, and the kill goes to the group, so anything it
-        // started dies with it even after it has exited. Sent once: after the group is gone its
-        // id is free for the system to hand out again.
-        let killed = false;
-        const kill = () => {
-          lines.close();
-          if (killed || !child.pid) return;
-          killed = true;
-          try { process.kill(-child.pid, 'SIGKILL'); } catch { /* ESRCH: the group already exited; killing it again is moot */ }
-        };
-        let timer = setTimeout(() => { timedOut = true; abort.abort(); }, turnTimeout);
-        abort.signal.addEventListener('abort', kill);
-        // A client that left while the prompt file was being written has already aborted.
-        if (abort.signal.aborted) kill();
-        reap = async () => { clearTimeout(timer); abort.signal.removeEventListener('abort',kill); kill(); await exited; };
-        let message: any, stopped = false;
-        // Tool arguments arrive as JSON fragments, keyed by block index until the block stops.
-        const json = new Map<number, string>();
-        child.stdin.on('error', () => {});
-        child.stdin.end(JSON.stringify({type:'user',message:{role:'user',content:b.prompt}}) + '\n');
-        for await (const line of lines) {
-          let row;
-          try { row = JSON.parse(line); } catch { if (stopped) break; throw new Error('Malformed CLI output'); }
-          if (row.type === 'rate_limit_event') {
-            const {status, resetsAt, utilization} = row.rate_limit_info ?? {};
-            if (typeof utilization === 'number') util = utilization;
-            if (status === 'rejected') {
-              const until = Number(resetsAt) * 1000;
-              reset = Math.max(reset, Math.min(until > Date.now() ? until : Date.now()+1000, Date.now() + MAX_COOLDOWN));
-            } else if (status !== 'allowed') console.warn(JSON.stringify({quota_notice:status ?? 'unknown'}));
-            continue;
-          }
-          if (stopped) break;
-          // A result row before any complete message is the CLI reporting a failed request; its
-          // text is the CLI's own error line, which is what the caller needs to see.
-          if (row.type === 'result') { checkQuota(); throw new Failure(502, `Claude CLI error: ${String(row.result || row.subtype).slice(0,300)}`); }
-          if (row.type !== 'stream_event') continue;
-          let e = row.event;
-          const block = message?.content[e.index];
-          if (e.type.startsWith('content_block_') && e.type !== 'content_block_start' && !block) throw new Error('Unknown block index');
-          switch (e.type) {
-            case 'message_start': message = e.message; break;
-            case 'content_block_start': {
-              let cb = e.content_block;
-              if (cb.type === 'tool_use') {
-                // The model sometimes drops the MCP prefix; either spelling must name an offered tool.
-                const name = cb.name.startsWith(TOOL_PREFIX) ? cb.name.slice(TOOL_PREFIX.length) : cb.name;
-                if (!b.tools.some(t => t.name === name)) throw new Error('Unexpected tool call');
-                cb = {...cb, name}; e = {...e, content_block: cb}; json.set(e.index, '');
-              } else if (!/^(text|(redacted_)?thinking)$/.test(cb.type)) throw new Error('Unsupported output block');
-              message.content[e.index] = {...cb}; break;
-            }
-            case 'content_block_delta':
-              first ||= Date.now();
-              if (e.delta.type === 'text_delta') block.text += e.delta.text;
-              else if (e.delta.type === 'thinking_delta') block.thinking += e.delta.thinking;
-              else if (e.delta.type === 'signature_delta') block.signature = e.delta.signature;
-              else if (e.delta.type === 'input_json_delta') json.set(e.index, json.get(e.index) + e.delta.partial_json);
-              else throw new Error('Unsupported delta');
-              break;
-            case 'content_block_stop': if (json.has(e.index)) block.input = JSON.parse(json.get(e.index) || '{}'); break;
-            case 'ping': case 'message_stop': break;
-            case 'message_delta': Object.assign(message,e.delta); Object.assign(message.usage,e.usage); usage = message.usage; break;
-            default: throw new Error('Unexpected CLI event');
-          }
-          if (b.stream && !sse(res,e)) await once(res,'drain',{signal:abort.signal});
-          if (e.type !== 'message_stop') continue;
-          // The first complete message is the whole reply. Left running, the CLI would start more
-          // requests on its own: running a tool only the client can run, or retrying a reply cut
-          // at max_tokens. Its quota notice follows within the same instant, so the child gets a
-          // moment to deliver it and is killed at the next row or after 100 ms.
-          if (!message) throw new Error('Stop without a message');
-          if (b.stream) res.end();
-          else res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify(message));
-          stopped = answered = true; clearTimeout(timer); timer = setTimeout(kill, 100);
+      acquired = true; ready(); abort.signal.throwIfAborted();
+      // One account's try at the turn. What another account could still answer (a rate limit, a
+      // failed login) is thrown as a Failure marked failover.
+      const attempt = async (a: Pooled) => {
+        const limited = () => { if (a.reset > Date.now()) throw new Failure(429, 'Subscription rate limited', Math.ceil((a.reset - Date.now()) / 1000), true); };
+        // Once a day per account, while a sign-in is due within 3 days. Only the date is read.
+        if (Date.now() - a.warned > DAY) {
+          a.warned = Date.now();
+          const until = expiresAt(a);
+          if (until !== undefined && until - Date.now() < 3 * DAY) console.warn(JSON.stringify({login_expiring:a.id, days:Math.max(0, Math.floor((until - Date.now()) / DAY))}));
         }
-        // The loop can also end on a closed reader: stdout closed, or the kill helper closed it
-        // because the deadline passed or the client went away.
-        if (!stopped) { checkQuota(); throw new Error(`Incomplete CLI response (exit ${await exited})`); }
-      } finally { await reap(); offered.delete(token); await rm(file,{force:true}); }
+        const system = b.system ?? (process.env.BRIDGE_EMPTY_SYSTEM === '1' ? '' : undefined);
+        // A system prompt can be far longer than one argument may be, so it travels in a private file.
+        const token = `/mcp/${randomUUID()}`, file = join(tmpdir(), `bridge-${randomUUID()}`);
+        const host = req.socket.localAddress?.includes(':') ? `[${req.socket.localAddress}]` : req.socket.localAddress;
+        const args: string[] = ['-p','--model',b.model,'--input-format','stream-json','--output-format','stream-json','--include-partial-messages','--verbose','--tools','','--no-session-persistence','--strict-mcp-config',
+          // No settings sources and no auto-memory: the isolation of --safe-mode, which would also drop the MCP server carrying the client's tools.
+          '--setting-sources','','--settings','{"autoMemoryEnabled":false}','--exclude-dynamic-system-prompt-sections','--permission-prompts','none',
+          ...b.thinking, ...(b.effort ? ['--effort',b.effort] : []),
+          ...(system === undefined ? [] : system ? ['--system-prompt-file',file] : ['--system-prompt','']),
+          ...(b.tools.length ? ['--mcp-config',JSON.stringify({mcpServers:{bridge:{type:'http',url:`http://${host}:${req.socket.localPort}${token}`}}})] : [])];
+        const env: NodeJS.ProcessEnv = { PATH:process.env.PATH, HOME:process.env.HOME, USER:process.env.USER, CLAUDE_CONFIG_DIR:a.config, CLAUDE_CODE_MAX_OUTPUT_TOKENS:String(b.max),
+          // A token reaches only the child of its own account, read fresh so a new one needs no restart.
+          ...(a.token ? {CLAUDE_CODE_OAUTH_TOKEN:readFileSync(a.token, 'utf8').trim()} : {}),
+          // Deferred tool loading would hide the client's tools behind a search tool it never asked for.
+          ENABLE_TOOL_SEARCH:'false', ENABLE_CLAUDEAI_MCP_SERVERS:'0' };
+        let reap = async () => {};
+        a.active++;
+        try {
+          if (system) await writeFile(file, system, {mode:0o600});
+          if (b.tools.length) offered.set(token, b.tools);
+          const child = spawn(cli[0], [...cli.slice(1), ...args], {stdio:['pipe','pipe','ignore'], env, detached:true});
+          const lines = createInterface({input:child.stdout});
+          // Closing the reader is what ends the turn when stdout never closes: a failed spawn leaves it
+          // open, and so does a descendant that inherited the pipe and outlived the direct child.
+          const exited = new Promise<number|null>(resolve => {
+            child.once('error', () => { lines.close(); resolve(null); });
+            child.once('exit', resolve); child.once('close', resolve);
+          });
+          // The child leads its own process group, and the kill goes to the group, so anything it
+          // started dies with it even after it has exited. Sent once: after the group is gone its
+          // id is free for the system to hand out again.
+          let killed = false;
+          const kill = () => {
+            lines.close();
+            if (killed || !child.pid) return;
+            killed = true;
+            try { process.kill(-child.pid, 'SIGKILL'); } catch { /* ESRCH: the group already exited; killing it again is moot */ }
+          };
+          let timer = setTimeout(() => { timedOut = true; abort.abort(); }, turnTimeout);
+          abort.signal.addEventListener('abort', kill);
+          // A client that left while the prompt file was being written has already aborted.
+          if (abort.signal.aborted) kill();
+          reap = async () => { clearTimeout(timer); abort.signal.removeEventListener('abort',kill); kill(); await exited; };
+          let message: any, stopped = false;
+          // Tool arguments arrive as JSON fragments, keyed by block index until the block stops.
+          const json = new Map<number, string>();
+          child.stdin.on('error', () => {});
+          child.stdin.end(JSON.stringify({type:'user',message:{role:'user',content:b.prompt}}) + '\n');
+          for await (const line of lines) {
+            let row;
+            try { row = JSON.parse(line); } catch { if (stopped) break; throw new Error('Malformed CLI output'); }
+            if (row.type === 'rate_limit_event') {
+              const {status, resetsAt, utilization} = row.rate_limit_info ?? {};
+              if (typeof utilization === 'number') util = utilization;
+              if (status === 'rejected') {
+                const until = Number(resetsAt) * 1000;
+                a.reset = Math.max(a.reset, Math.min(until > Date.now() ? until : Date.now()+1000, Date.now() + MAX_COOLDOWN));
+              } else if (status !== 'allowed') console.warn(JSON.stringify({quota_notice:status ?? 'unknown'}));
+              continue;
+            }
+            if (stopped) break;
+            // A login that is expired, revoked or missing; the CLI makes no request for it.
+            if (row.type === 'assistant' && row.error === 'authentication_failed') { a.broken = stamp(a); throw new Failure(502, 'Claude login failed', 0, true); }
+            // A result row before any complete message is the CLI reporting a failed request; its
+            // text is the CLI's own error line, which is what the caller needs to see.
+            if (row.type === 'result') { limited(); throw new Failure(502, `Claude CLI error: ${String(row.result || row.subtype).slice(0,300)}`); }
+            if (row.type !== 'stream_event') continue;
+            let e = row.event;
+            const block = message?.content[e.index];
+            if (e.type.startsWith('content_block_') && e.type !== 'content_block_start' && !block) throw new Error('Unknown block index');
+            switch (e.type) {
+              case 'message_start': message = e.message; break;
+              case 'content_block_start': {
+                let cb = e.content_block;
+                if (cb.type === 'tool_use') {
+                  // The model sometimes drops the MCP prefix; either spelling must name an offered tool.
+                  const name = cb.name.startsWith(TOOL_PREFIX) ? cb.name.slice(TOOL_PREFIX.length) : cb.name;
+                  if (!b.tools.some(t => t.name === name)) throw new Error('Unexpected tool call');
+                  cb = {...cb, name}; e = {...e, content_block: cb}; json.set(e.index, '');
+                } else if (!/^(text|(redacted_)?thinking)$/.test(cb.type)) throw new Error('Unsupported output block');
+                message.content[e.index] = {...cb}; break;
+              }
+              case 'content_block_delta':
+                first ||= Date.now();
+                if (e.delta.type === 'text_delta') block.text += e.delta.text;
+                else if (e.delta.type === 'thinking_delta') block.thinking += e.delta.thinking;
+                else if (e.delta.type === 'signature_delta') block.signature = e.delta.signature;
+                else if (e.delta.type === 'input_json_delta') json.set(e.index, json.get(e.index) + e.delta.partial_json);
+                else throw new Error('Unsupported delta');
+                break;
+              case 'content_block_stop': if (json.has(e.index)) block.input = JSON.parse(json.get(e.index) || '{}'); break;
+              case 'ping': case 'message_stop': break;
+              case 'message_delta': Object.assign(message,e.delta); Object.assign(message.usage,e.usage); usage = message.usage; break;
+              default: throw new Error('Unexpected CLI event');
+            }
+            if (b.stream && !sse(res,e)) await once(res,'drain',{signal:abort.signal});
+            if (e.type !== 'message_stop') continue;
+            // The first complete message is the whole reply. Left running, the CLI would start more
+            // requests on its own: running a tool only the client can run, or retrying a reply cut
+            // at max_tokens. Its quota notice follows within the same instant, so the child gets a
+            // moment to deliver it and is killed at the next row or after 100 ms.
+            if (!message) throw new Error('Stop without a message');
+            if (b.stream) res.end();
+            else res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify(message));
+            stopped = answered = true; clearTimeout(timer); timer = setTimeout(kill, 100);
+          }
+          // The loop can also end on a closed reader: stdout closed, or the kill helper closed it
+          // because the deadline passed or the client went away.
+          if (!stopped) { limited(); throw new Error(`Incomplete CLI response (exit ${await exited})`); }
+        } finally { a.active--; await reap(); offered.delete(token); await rm(file,{force:true}); }
+      };
+      // The next account takes the turn only while the client has seen nothing of this one.
+      for (const tried = new Set<string>(); ;) {
+        const a = pick(tried);
+        if (!a) throw exhausted(failed);
+        tried.add(a.id); used = a.id;
+        try { await attempt(a); break; }
+        catch (err) {
+          if (!(err instanceof Failure && err.failover) || res.headersSent || abort.signal.aborted) throw err;
+          failed = err;
+        }
+      }
     } catch (err) {
       const f = err instanceof Failure ? err : timedOut ? new Failure(504,'Claude CLI turn timed out') : new Failure(502,'Claude CLI request failed');
       // Internal reasons name a parser state or an exit code, never CLI output or prompt text.
@@ -491,14 +566,14 @@ export function bridge(secret: string, cli = ['claude'], turnTimeout = 600_000, 
       }
     } finally {
       if (acquired) { const next = queue.values().next().value; if (next) { queue.delete(next); next(); } else active--; }
-      if (model) console.info(JSON.stringify({model,status:res.statusCode,aborted:abort.signal.aborted,...(timedOut ? {timeout:true} : {}),ms:Date.now()-started,...(first ? {first_text_ms:first-started} : {}),...(usage ? {in_tokens:usage.input_tokens ?? 0,out_tokens:usage.output_tokens ?? 0,cache_read:usage.cache_read_input_tokens ?? 0,cache_write:usage.cache_creation_input_tokens ?? 0} : {}),...(util === undefined ? {} : {utilization:util}),...(reason ? {error:reason} : {})}));
+      if (model) console.info(JSON.stringify({model,status:res.statusCode,aborted:abort.signal.aborted,...(timedOut ? {timeout:true} : {}),ms:Date.now()-started,...(first ? {first_text_ms:first-started} : {}),...(usage ? {in_tokens:usage.input_tokens ?? 0,out_tokens:usage.output_tokens ?? 0,cache_read:usage.cache_read_input_tokens ?? 0,cache_write:usage.cache_creation_input_tokens ?? 0} : {}),...(util === undefined ? {} : {utilization:util}),...(used ? {account:used} : {}),...(reason ? {error:reason} : {})}));
     }
   });
 }
 if (import.meta.main) {
   const maxQueue = process.env.BRIDGE_MAX_QUEUE?.trim();
   const server = bridge(process.env.BRIDGE_SECRET ?? '', process.env.BRIDGE_CLI?.split(' '), undefined, undefined,
-    maxQueue === undefined ? undefined : Number(maxQueue || NaN));
+    maxQueue === undefined ? undefined : Number(maxQueue || NaN), accounts());
   server.on('error', e => { console.error(`bridge: ${e.message}`); process.exit(1); });
   // Tells a parent that asked (claude-bridge serve) that the address is bound; nobody else is listening for it.
   server.listen(Number(process.env.BRIDGE_PORT ?? 8787), process.env.BRIDGE_HOST ?? '127.0.0.1', () => process.send?.('listening'));
