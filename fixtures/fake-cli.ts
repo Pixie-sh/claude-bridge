@@ -1,7 +1,9 @@
 // Stands in for `claude -p --input-format stream-json`: one user message on stdin, stream-json rows
 // on stdout. The scenario is chosen by how the prompt text ends.
 const blocks: any[] = JSON.parse(await Bun.stdin.text()).message.content;
-const prompt = blocks.map(b => b.type === 'text' ? b.text : `[${b.type}]`).join('\n');
+// An account's config dir may hold a "mode" file naming the scenario for every turn run on it.
+const mode = process.env.CLAUDE_CONFIG_DIR ? await Bun.file(`${process.env.CLAUDE_CONFIG_DIR}/mode`).text().catch(() => '') : '';
+const prompt = blocks.map(b => b.type === 'text' ? b.text : `[${b.type}]`).join('\n') + mode.trim();
 const arg = (flag: string) => { const at = process.argv.indexOf(flag); return at > 0 ? process.argv[at+1] : undefined; };
 if (arg('--spawns')) await Bun.write(`${arg('--spawns')}/p${process.pid}`, '');
 const quota = (status: string, resetsAt: number) =>
@@ -15,6 +17,12 @@ if (prompt.endsWith('slow')) await Bun.sleep(400);
 if (prompt.endsWith('orphan')) {
   const orphan = Bun.spawn(['sleep','5'], {stdout:'inherit', stderr:'inherit', stdin:'ignore'});
   if (arg('--spawns')) await Bun.write(`${arg('--spawns')}/p${process.pid}`, String(orphan.pid));
+}
+// What the real CLI prints for an expired, revoked or missing login, without calling the API.
+if (prompt.endsWith('noauth')) {
+  console.log(JSON.stringify({type:'assistant',error:'authentication_failed',message:{role:'assistant',content:[{type:'text',text:'Not logged in'}]}}));
+  console.log(JSON.stringify({type:'result',subtype:'success',is_error:true,result:'Not logged in'}));
+  process.exit(1);
 }
 if (prompt.endsWith('garbage')) { console.log('not json'); process.exit(1); }
 // A request the API refused: no message at all, only a failed result row carrying the CLI's error line.
@@ -56,7 +64,7 @@ let echo = prompt;
 if (prompt.includes('inspect-media')) echo = JSON.stringify(blocks);
 if (prompt.endsWith('probe')) echo = JSON.stringify({argv:process.argv.slice(4), tokens:process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS ?? null,
   system:arg('--system-prompt-file') ? await Bun.file(arg('--system-prompt-file')!).text() : null,
-  secret:'BRIDGE_SECRET' in process.env, oauth:'CLAUDE_CODE_OAUTH_TOKEN' in process.env, config:'CLAUDE_CONFIG_DIR' in process.env});
+  secret:'BRIDGE_SECRET' in process.env, oauth:'CLAUDE_CODE_OAUTH_TOKEN' in process.env, account:process.env.CLAUDE_CODE_OAUTH_TOKEN ?? process.env.CLAUDE_CONFIG_DIR?.split('/').at(-2) ?? null, config:'CLAUDE_CONFIG_DIR' in process.env});
 // What a real CLI does with the MCP endpoint: handshake, an unknown probe method, then the tool list.
 if (prompt.endsWith('mcp')) echo = JSON.stringify({
   init:(await (await rpc({id:1,method:'initialize',params:{protocolVersion:'2025-11-25'}})).json() as any).result.protocolVersion,

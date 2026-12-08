@@ -1,7 +1,7 @@
 import {test,expect,beforeEach,afterEach} from 'bun:test';
-import {bridge} from './bridge';
+import {bridge, accounts, expiresAt, type Account} from './bridge';
 import {once} from 'node:events';
-import {mkdtemp, readdir, readFile, rm} from 'node:fs/promises';
+import {mkdtemp, mkdir, readdir, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {deflateRawSync} from 'node:zlib';
@@ -390,4 +390,84 @@ test('configured queue admits a burst of 24 and rejects the 25th', async () => {
   const busy = replies.find(r => r.status === 429)!;
   expect(busy.headers.get('retry-after')).toBe('1');
   expect(await busy.json()).toMatchObject({error:{message:'Bridge busy'}});
+});
+
+// A bridge over several accounts; each one's "mode" file picks the fake CLI's scenario for it.
+async function pool(modes: Record<string,string>, tokens: Record<string,string> = {}) {
+  const root = await mkdtemp(join(tmpdir(),'accounts-')), list: Account[] = [];
+  for (const [id, mode] of Object.entries(modes)) {
+    const config = tokens[id] ? join(root,id) : join(root,id,'login');
+    await mkdir(config,{recursive:true});
+    if (mode) await writeFile(join(config,'mode'), mode);
+    if (tokens[id]) await writeFile(join(config,'token'), tokens[id]);
+    list.push(tokens[id] ? {id, config, token:join(config,'token')} : {id, config});
+  }
+  server.close();
+  server = bridge('test',[process.execPath,`${import.meta.dir}/fixtures/fake-cli.ts`,'--spawns',dir],undefined,256*1024,undefined,list);
+  url = `${await serve(server)}/v1/messages`;
+  return root;
+}
+const who = async () => { const r = await post('probe'); expect(r.status).toBe(200); return JSON.parse(((await r.json()) as any).content[0].text); };
+test('a rate-limited account hands the turn to the next one', async () => {
+  const root = await pool({a:'quota', b:''});
+  try {
+    for (let i = 0; i < 3; i++) expect((await who()).account).toBe('b');
+    // a failed once and is cooling down, so it is not asked again.
+    expect(await spawnCount()).toBe(4);
+  } finally { await rm(root,{recursive:true,force:true}); }
+});
+test('when every account is limited the turn fails with the earliest reset', async () => {
+  const root = await pool({a:'quota', b:'quota'});
+  try {
+    const res = await post('hi');
+    expect(res.status).toBe(429); expect(Number(res.headers.get('retry-after'))).toBeGreaterThan(50);
+    expect((await post('hi')).status).toBe(429);
+    expect(await spawnCount()).toBe(2);
+  } finally { await rm(root,{recursive:true,force:true}); }
+});
+test('turns go round the accounts', async () => {
+  const root = await pool({a:'', b:''});
+  try { expect(new Set([(await who()).account, (await who()).account])).toEqual(new Set(['a','b'])); }
+  finally { await rm(root,{recursive:true,force:true}); }
+});
+test('a failed login is set aside until it is signed in again', async () => {
+  const root = await pool({a:'noauth', b:''});
+  try {
+    for (let i = 0; i < 3; i++) expect((await who()).account).toBe('b');
+    expect(await spawnCount()).toBe(4);
+    const login = join(root,'a','login');
+    await rm(join(login,'mode')); await writeFile(join(login,'.credentials.json'),'{}');
+    const seen = new Set([(await who()).account, (await who()).account]);
+    expect(seen.has('a')).toBe(true);
+  } finally { await rm(root,{recursive:true,force:true}); }
+});
+test('only a failed login and nothing else left fails as a login error', async () => {
+  const root = await pool({a:'noauth'});
+  try {
+    expect((await post('hi')).status).toBe(502);
+    expect((await post('hi')).status).toBe(503);
+  } finally { await rm(root,{recursive:true,force:true}); }
+});
+test('a token reaches only the child of its own account', async () => {
+  const root = await pool({t:'', b:''}, {t:'tok-1'});
+  try {
+    const seen = [await who(), await who()].sort((x, y) => String(x.account).localeCompare(String(y.account)));
+    expect(seen.map(s => [s.account, s.oauth])).toEqual([['b',false],['tok-1',true]]);
+  } finally { await rm(root,{recursive:true,force:true}); }
+});
+test('accounts are found beside the login, and their deadlines read', async () => {
+  const root = await mkdtemp(join(tmpdir(),'accounts-'));
+  try {
+    await mkdir(join(root,'login'),{recursive:true});
+    await mkdir(join(root,'accounts','x'),{recursive:true}); await writeFile(join(root,'accounts','x','token'),'t');
+    await mkdir(join(root,'accounts','y','login'),{recursive:true}); await mkdir(join(root,'accounts','Bad'));
+    const found = accounts({CLAUDE_CONFIG_DIR:join(root,'login')});
+    expect(found.map(a => a.id)).toEqual(['default','x','y']);
+    expect(found[1].token).toBe(join(root,'accounts','x','token'));
+    expect(found[2].config).toBe(join(root,'accounts','y','login'));
+    await writeFile(join(root,'login','.credentials.json'),JSON.stringify({claudeAiOauth:{refreshTokenExpiresAt:1797970128992}}));
+    expect(expiresAt(found[0])).toBe(1797970128992);
+    expect(expiresAt(found[1])! - Date.now()).toBeGreaterThan(364 * 86_400_000);
+    expect(expiresAt(found[2])).toBeUndefined();
+  } finally { await rm(root,{recursive:true,force:true}); }
 });
