@@ -9,6 +9,10 @@ import { tmpdir } from 'node:os';
 import { dirname, join, posix } from 'node:path';
 import { inflateRawSync } from 'node:zlib';
 
+// Gateway alias suffixes and the pinned model IDs advertised by discovery.
+export const MODELS: Readonly<Record<string, string>> = {'haiku5.5':'claude-haiku-5-5', 'sonnet5.5':'claude-sonnet-5-5', 'opus5.5':'claude-opus-5-5', 'fable5.2':'claude-fable-5-2'};
+const catalog = Object.entries(MODELS).map(([display_name, id]) => ({type:'model', id, display_name, created_at:'1970-01-01T00:00:00Z'}));
+const modelList = JSON.stringify({data:catalog, first_id:catalog[0]?.id ?? null, last_id:catalog.at(-1)?.id ?? null, has_more:false});
 const models = new Map(['opus', 'sonnet', 'haiku', 'fable'].flatMap(m => [[m, m], [`claude-${m}`, m]] as [string,string][]));
 class Failure extends Error {
   // failover: another account could still answer this turn (a rate limit, a failed login).
@@ -408,8 +412,10 @@ export function bridge(secret: string, cli = ['claude'], turnTimeout = 600_000, 
       if (path === '/health' && req.method === 'GET') { res.end('ok'); return; }
       const tools = offered.get(path);
       if (tools) { await mcp(req, res, tools); return; }
-      if (path !== '/v1/messages' || req.method !== 'POST') throw new Failure(404, 'Not found');
+      const discovery = path === '/v1/models' && req.method === 'GET';
+      if (!discovery && (path !== '/v1/messages' || req.method !== 'POST')) throw new Failure(404, 'Not found');
       if (!timingSafeEqual(digest(String(req.headers['x-api-key'] ?? '')), digest(secret))) throw new Failure(401, 'Invalid bridge key');
+      if (discovery) { res.writeHead(200, {'content-type':'application/json','cache-control':'no-store'}).end(modelList); return; }
       const b = parse(await read(req)); model = b.model;
       ready();
       if (active >= 16) {

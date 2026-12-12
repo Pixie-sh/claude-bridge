@@ -83,6 +83,11 @@ but a clean directory and a dedicated identity are what actually bound the blast
 ## Wire contract
 
 `GET /health` → `ok`, unauthenticated liveness only (not a login or quota check).
+
+`GET /v1/models` lists the pinned Haiku, Sonnet, Opus and Fable model IDs used by the gateway
+command. It requires the bridge `x-api-key`, returns the whole catalog in one Anthropic-style
+page, and spends no quota. It does not check which models your account is entitled to use.
+The `created_at` field uses the Unix epoch because the bridge does not track model release dates.
 `POST /v1/messages` → the request fields below; anything else 404s. Routes match the URL path, so
 a query string does not change routing.
 

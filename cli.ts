@@ -9,6 +9,8 @@ import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
+import { MODELS } from './bridge';
+export { MODELS };
 
 const NAME = 'claude-bridge';
 // Stamped into every install, so "status" can tell a running bridge's code from this CLI's.
@@ -50,8 +52,6 @@ export function instance(name?: string): Instance {
   return {name, id, home: `/var/lib/${id}`, conf: name ? `${SYSTEM_DIR}/instances/${name}` : SYSTEM_DIR};
 }
 const plistPath = () => join(home(), 'Library/LaunchAgents', `${NAME}.plist`);
-// Gateway alias suffix and the Anthropic model id behind it.
-export const MODELS: Record<string,string> = {'haiku5.5':'claude-haiku-5-5', 'sonnet5.5':'claude-sonnet-5-5', 'opus5.5':'claude-opus-5-5', 'fable5.2':'claude-fable-5-2'};
 const USAGE = `usage: ${NAME} <command> [--instance <id>]
 
   version                   print CLI version and source commit (also --version)
