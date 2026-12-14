@@ -1,5 +1,5 @@
 import {test,expect} from 'bun:test';
-import {main, instance, parseEnv, endpoint, systemdUnit, launchdPlist, dockerFiles, litellmModels, litellmYaml, usageSummary, usageText, VERSION, MODELS} from './cli';
+import {main, instance, parseEnv, endpoint, systemdUnit, launchdPlist, dockerFiles, litellmModels, litellmYaml, usageSummary, usageText, liveQuota, quotaText, VERSION, MODELS} from './cli';
 import {bridge} from './bridge';
 import {once} from 'node:events';
 import {createServer} from 'node:http';
@@ -48,6 +48,47 @@ test('usage adds up the bridge request log and ignores everything else', () => {
   expect(report).toContain('3 requests, 2 failed (last 50 log lines)');
   expect(report).toMatch(/m1\s+2\s+1\s+10\s+2\s+100\s+5/);
   expect(usageText('rs', usageSummary(''), '50')).toContain('not reported');
+});
+test('openapi prints the documented routes and refuses to guess a format', async () => {
+  const r = await cli(['openapi','--json']);
+  expect(r.code).toBe(0);
+  const spec = JSON.parse(r.out);
+  expect(spec.openapi).toBe('3.1.0');
+  expect(Object.keys(spec.paths).sort()).toEqual(['/health','/v1/messages','/v1/models']);
+  expect(spec.components.schemas.Model.properties.id.enum).toEqual(Object.values(MODELS));
+  expect((await cli(['openapi'])).code).not.toBe(0);
+});
+test('live quota asks with each account\'s own token, keeps only the windows and never shows the token', async () => {
+  const seen: string[] = [];
+  const s = createServer((req, res) => {
+    seen.push(String(req.headers.authorization));
+    if (req.headers['anthropic-beta'] !== 'oauth-2025-04-20') { res.writeHead(400).end(); return; }
+    if (req.headers.authorization === 'Bearer refused') { res.writeHead(401).end(); return; }
+    res.writeHead(200, {'content-type':'application/json'}).end(JSON.stringify({five_hour:{utilization:42,resets_at:'2026-01-02T15:10:00Z'},seven_day:{utilization:18},seven_day_opus:null,email:'x@example.com'}));
+  }).listen(0, '127.0.0.1');
+  await once(s, 'listening');
+  const url = `http://127.0.0.1:${(s.address() as {port:number}).port}/`;
+  const dir = await temp();
+  try {
+    const login = (name: string, o: object) => mkdir(join(dir, name), {recursive:true}).then(() => writeFile(join(dir, name, '.credentials.json'), JSON.stringify({claudeAiOauth:o})));
+    await login('ok', {accessToken:'tok-ok', expiresAt:Date.now() + 60_000});
+    await login('old', {accessToken:'tok-old', expiresAt:Date.now() - 1});
+    await writeFile(join(dir, 'token'), 'refused\n');
+    const live = {
+      ok: await liveQuota({id:'ok', config:join(dir,'ok')}, dir, url),
+      old: await liveQuota({id:'old', config:join(dir,'old')}, dir, url),
+      tok: await liveQuota({id:'tok', config:dir, token:join(dir,'token')}, dir, url),
+      none: await liveQuota({id:'none', config:join(dir,'missing')}, dir, url),
+    };
+    expect(seen).toEqual(['Bearer tok-ok', 'Bearer refused']);
+    expect(live.ok).toEqual({windows:{five_hour:{utilization:42,resets_at:'2026-01-02T15:10:00Z'},seven_day:{utilization:18}}});
+    expect(live.old).toEqual({error:expect.stringContaining('expired')});
+    expect(live.tok).toEqual({error:expect.stringContaining('refused')});
+    expect(live.none).toEqual({error:'no login file'});
+    const text = quotaText(live);
+    expect(text).toMatch(/ok: session \(5h\) 42% resets .+, week 18%/);
+    expect(text).not.toMatch(/tok-|refused\n|example\.com/);
+  } finally { s.close(); await rm(dir, {recursive:true, force:true}); }
 });
 test('reads environment files and finds the local endpoint', () => {
   expect(parseEnv('# note\nA=1\n\nB=x=y\nbroken\n')).toEqual({A:'1',B:'x=y'});
