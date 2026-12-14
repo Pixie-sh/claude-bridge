@@ -1,7 +1,8 @@
 import {test,expect,beforeEach,afterEach} from 'bun:test';
-import {bridge} from './bridge';
+import {file, sleep} from 'bun';
+import {bridge, accounts, expiresAt, type Account} from './bridge';
 import {once} from 'node:events';
-import {mkdtemp, readdir, readFile, rm} from 'node:fs/promises';
+import {mkdtemp, mkdir, readdir, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {deflateRawSync} from 'node:zlib';
@@ -41,6 +42,21 @@ test('routes match the path, not the query', async () => {
   expect((await post('hello',{},'test','?beta=true')).status).toBe(200);
   expect((await post('hello',{},'test','/trailing')).status).toBe(404);
 });
+test('lists all pinned models without starting Claude', async () => {
+  const endpoint = `${base}/v1/models`;
+  expect((await fetch(endpoint)).status).toBe(401);
+  expect((await fetch(endpoint, {headers:{'x-api-key':'bad'}})).status).toBe(401);
+  const res = await fetch(endpoint, {headers:{'x-api-key':'test'}});
+  expect(res.status).toBe(200);
+  expect(res.headers.get('content-type')).toBe('application/json');
+  const body = await res.json() as {data:{id:string, type:string}[], first_id:string, last_id:string, has_more:boolean};
+  expect(body.data.map(m => m.id)).toEqual(['claude-haiku-5-5','claude-sonnet-5-5','claude-opus-5-5','claude-fable-5-2']);
+  expect(body.data.every(m => m.type === 'model')).toBe(true);
+  expect(body.first_id).toBe('claude-haiku-5-5');
+  expect(body.last_id).toBe('claude-fable-5-2');
+  expect(body.has_more).toBe(false);
+  expect(await spawnCount()).toBe(0);
+});
 test('rejects bad keys and unsupported parameters', async () => {
   expect((await post('hi',{},'bad')).status).toBe(401);
   expect((await post('hi',{output_format:{}})).status).toBe(400);
@@ -70,8 +86,8 @@ test('passes alias, system prompt file and token setting, and no credentials', a
     expect(seen.argv).toEqual(expect.arrayContaining(['--model','haiku','--system-prompt-file']));
     expect(seen.system).toBe('be brief');
     // The prompt file is private to the turn and gone once the child is reaped, just after the reply.
-    await Bun.sleep(300);
-    expect(await Bun.file(seen.argv[seen.argv.indexOf('--system-prompt-file')+1]).exists()).toBe(false);
+    await sleep(300);
+    expect(await file(seen.argv[seen.argv.indexOf('--system-prompt-file')+1]).exists()).toBe(false);
     expect(seen.argv).not.toContain('undefined');
     expect(seen.tokens).toBe('32');
     // An unset CLAUDE_CONFIG_DIR stays absent in the child instead of arriving as "undefined".
@@ -228,7 +244,7 @@ test('offers the client tools to the child over MCP, for that turn only', async 
   const seen = JSON.parse(((await (await post('mcp',{tools})).json()) as any).content[0].text);
   expect(seen).toEqual({init:'2025-11-25',notified:202,unknown:-32601,tools:[{name:'get_weather',description:'Get weather',inputSchema:tools[0].input_schema}]});
   const config = (await argv({tools})).find(a => a.includes('mcpServers'))!;
-  await Bun.sleep(300);
+  await sleep(300);
   expect((await fetch(JSON.parse(config).mcpServers.bridge.url,{method:'POST',body:'{}'})).status).toBe(404);
   expect(await argv({})).not.toContain('--mcp-config');
   for (const bad of [[{name:'x'}], [{name:'x',input_schema:{},type:'bash_20250124'}], {}])
@@ -284,7 +300,7 @@ test('a late quota denial still finishes the turn, then cools down', async () =>
   expect((await post('quota_late')).status).toBe(200);
   // The notice follows the reply, so the client can have its answer before the bridge has read it.
   let res = await post('hi');
-  for (let i = 0; i < 20 && res.status === 200; i++) { await Bun.sleep(10); res = await post('hi'); }
+  for (let i = 0; i < 20 && res.status === 200; i++) { await sleep(10); res = await post('hi'); }
   expect(res.status).toBe(429);
   expect(Number(res.headers.get('retry-after'))).toBeGreaterThan(3000);
 });
@@ -313,15 +329,17 @@ test('missing executable fails once and frees the slot', async () => {
 });
 test('client cancellation reaps the active child', async () => {
   const reader = (await post('disconnect',{stream:true})).body!.getReader();
-  let data = '', pid;
-  while (!(pid = /"text":"(\d+)"/.exec(data)?.[1])) {
+  let data = '';
+  let pid: string | undefined;
+  while (!pid) {
     const part = await reader.read(); if (part.done) throw Error('Missing child PID');
     data += new TextDecoder().decode(part.value);
+    pid = /"text":"(\d+)"/.exec(data)?.[1];
   }
   await reader.cancel();
   for (let i = 0; i < 100; i++) {
     try { process.kill(Number(pid),0); } catch (e: any) { expect(e.code).toBe('ESRCH'); return; }
-    await Bun.sleep(10);
+    await sleep(10);
   }
   throw Error('Child still running');
 });
@@ -366,13 +384,13 @@ test('answers at the end of the message without waiting for the child to exit', 
 });
 test('a cancelled queued request never starts', async () => {
   const slow = Array.from({length:16}, () => post('slow'));
-  for (let i = 0; i < 100 && (await spawnCount()) < 16; i++) await Bun.sleep(10);
+  for (let i = 0; i < 100 && (await spawnCount()) < 16; i++) await sleep(10);
   expect(await spawnCount()).toBe(16);
   const queued = new AbortController();
   const waiting = fetch(url,{method:'POST',headers:{'x-api-key':'test'},signal:queued.signal,
     body:JSON.stringify({model:'haiku',max_tokens:32,messages:[{role:'user',content:'slow'}]})})
     .then(() => 'answered', () => 'aborted');
-  await Bun.sleep(50);
+  await sleep(50);
   queued.abort();
   expect(await waiting).toBe('aborted');
   expect((await Promise.all(slow)).every(r => r.status === 200)).toBe(true);
@@ -390,4 +408,84 @@ test('configured queue admits a burst of 24 and rejects the 25th', async () => {
   const busy = replies.find(r => r.status === 429)!;
   expect(busy.headers.get('retry-after')).toBe('1');
   expect(await busy.json()).toMatchObject({error:{message:'Bridge busy'}});
+});
+
+// A bridge over several accounts; each one's "mode" file picks the fake CLI's scenario for it.
+async function pool(modes: Record<string,string>, tokens: Record<string,string> = {}) {
+  const root = await mkdtemp(join(tmpdir(),'accounts-')), list: Account[] = [];
+  for (const [id, mode] of Object.entries(modes)) {
+    const config = tokens[id] ? join(root,id) : join(root,id,'login');
+    await mkdir(config,{recursive:true});
+    if (mode) await writeFile(join(config,'mode'), mode);
+    if (tokens[id]) await writeFile(join(config,'token'), tokens[id]);
+    list.push(tokens[id] ? {id, config, token:join(config,'token')} : {id, config});
+  }
+  server.close();
+  server = bridge('test',[process.execPath,`${import.meta.dir}/fixtures/fake-cli.ts`,'--spawns',dir],undefined,256*1024,undefined,list);
+  url = `${await serve(server)}/v1/messages`;
+  return root;
+}
+const who = async () => { const r = await post('probe'); expect(r.status).toBe(200); return JSON.parse(((await r.json()) as any).content[0].text); };
+test('a rate-limited account hands the turn to the next one', async () => {
+  const root = await pool({a:'quota', b:''});
+  try {
+    for (let i = 0; i < 3; i++) expect((await who()).account).toBe('b');
+    // a failed once and is cooling down, so it is not asked again.
+    expect(await spawnCount()).toBe(4);
+  } finally { await rm(root,{recursive:true,force:true}); }
+});
+test('when every account is limited the turn fails with the earliest reset', async () => {
+  const root = await pool({a:'quota', b:'quota'});
+  try {
+    const res = await post('hi');
+    expect(res.status).toBe(429); expect(Number(res.headers.get('retry-after'))).toBeGreaterThan(50);
+    expect((await post('hi')).status).toBe(429);
+    expect(await spawnCount()).toBe(2);
+  } finally { await rm(root,{recursive:true,force:true}); }
+});
+test('turns go round the accounts', async () => {
+  const root = await pool({a:'', b:''});
+  try { expect(new Set([(await who()).account, (await who()).account])).toEqual(new Set(['a','b'])); }
+  finally { await rm(root,{recursive:true,force:true}); }
+});
+test('a failed login is set aside until it is signed in again', async () => {
+  const root = await pool({a:'noauth', b:''});
+  try {
+    for (let i = 0; i < 3; i++) expect((await who()).account).toBe('b');
+    expect(await spawnCount()).toBe(4);
+    const login = join(root,'a','login');
+    await rm(join(login,'mode')); await writeFile(join(login,'.credentials.json'),'{}');
+    const seen = new Set([(await who()).account, (await who()).account]);
+    expect(seen.has('a')).toBe(true);
+  } finally { await rm(root,{recursive:true,force:true}); }
+});
+test('only a failed login and nothing else left fails as a login error', async () => {
+  const root = await pool({a:'noauth'});
+  try {
+    expect((await post('hi')).status).toBe(502);
+    expect((await post('hi')).status).toBe(503);
+  } finally { await rm(root,{recursive:true,force:true}); }
+});
+test('a token reaches only the child of its own account', async () => {
+  const root = await pool({t:'', b:''}, {t:'tok-1'});
+  try {
+    const seen = [await who(), await who()].sort((x, y) => String(x.account).localeCompare(String(y.account)));
+    expect(seen.map(s => [s.account, s.oauth])).toEqual([['b',false],['tok-1',true]]);
+  } finally { await rm(root,{recursive:true,force:true}); }
+});
+test('accounts are found beside the login, and their deadlines read', async () => {
+  const root = await mkdtemp(join(tmpdir(),'accounts-'));
+  try {
+    await mkdir(join(root,'login'),{recursive:true});
+    await mkdir(join(root,'accounts','x'),{recursive:true}); await writeFile(join(root,'accounts','x','token'),'t');
+    await mkdir(join(root,'accounts','y','login'),{recursive:true}); await mkdir(join(root,'accounts','Bad'));
+    const found = accounts({CLAUDE_CONFIG_DIR:join(root,'login')});
+    expect(found.map(a => a.id)).toEqual(['default','x','y']);
+    expect(found[1].token).toBe(join(root,'accounts','x','token'));
+    expect(found[2].config).toBe(join(root,'accounts','y','login'));
+    await writeFile(join(root,'login','.credentials.json'),JSON.stringify({claudeAiOauth:{refreshTokenExpiresAt:1797970128992}}));
+    expect(expiresAt(found[0])).toBe(1797970128992);
+    expect(expiresAt(found[1])! - Date.now()).toBeGreaterThan(364 * 86_400_000);
+    expect(expiresAt(found[2])).toBeUndefined();
+  } finally { await rm(root,{recursive:true,force:true}); }
 });
