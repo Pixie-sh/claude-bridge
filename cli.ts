@@ -61,6 +61,8 @@ const USAGE = `usage: ${NAME} <command> [--instance <id>]
   usage [-n <lines>]        requests and tokens per model, read back from each instance's log
                             --live adds each account's quota, asked of Anthropic as /usage does
                             --format json for machine-readable output
+  serve-metrics             follow every bridge's log and serve Prometheus metrics on /metrics
+                            --host <addr> (default 127.0.0.1)  --port <n> (default 9464)
   openapi --json            print the bridge's HTTP API as an OpenAPI 3.1 document
   logs [-f] [-n <lines>]    logs of a service or a container
   key show | rotate         print the bridge key, or replace it
@@ -117,6 +119,45 @@ export function usageText(name: string, s: ReturnType<typeof usageSummary>, line
     ...rows.map(row => row.map((v, i) => i ? v.padStart(widths[i]) : v.padEnd(widths[i])).join('  ')),
     'Tokens are reported totals only; older requests may have no token counts.'].join('\n');
 }
+// Prometheus families, in output order. Series are kept per family as `name{labels}` → value.
+const FAMILIES: Record<string, [string, string]> = {
+  claude_bridge_up: ['gauge', '1 when the bridge answers /health at scrape time'],
+  claude_bridge_requests_total: ['counter', 'Turns answered, by HTTP status'],
+  claude_bridge_failed_requests_total: ['counter', 'Turns that failed: status >= 400, or an error after a 200 stream started'],
+  claude_bridge_tokens_total: ['counter', 'Tokens the CLI reported'],
+  claude_bridge_request_duration_seconds: ['histogram', 'Whole turn duration'],
+  claude_bridge_first_text_seconds: ['histogram', 'Time to the first text of a turn'],
+  claude_bridge_quota_utilization_percent: ['gauge', 'Last observed session quota utilization of an account'],
+  claude_bridge_quota_notices_total: ['counter', 'Quota warnings the CLI passed on'],
+};
+const BUCKETS = [0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600];
+export type Metrics = Map<string, Map<string, number>>;
+const labelText = (l: Record<string, string>) => `{${Object.entries(l).map(([k, v]) => `${k}="${v.replace(/[\\"]/g, '\\$&').replace(/\n/g, '\\n')}"`).join(',')}}`;
+function add(m: Metrics, family: string, l: Record<string, string>, v = 1, series = family, set = false) {
+  const f = m.get(family) ?? m.set(family, new Map()).get(family)!, k = series + labelText(l);
+  f.set(k, set ? v : (f.get(k) ?? 0) + v);
+}
+function observe(m: Metrics, family: string, l: Record<string, string>, seconds: number) {
+  for (const le of [...BUCKETS.map(String), '+Inf']) add(m, family, {...l, le}, le === '+Inf' || seconds <= Number(le) ? 1 : 0, `${family}_bucket`);
+  add(m, family, l, seconds, `${family}_sum`); add(m, family, l, 1, `${family}_count`);
+}
+// One line of a bridge's log, read the way usageSummary reads it; anything else is skipped.
+export function recordLine(m: Metrics, instance: string, line: string) {
+  let row: any;
+  try { row = JSON.parse(line); } catch { return; }
+  if (typeof row?.quota_notice === 'string') add(m, 'claude_bridge_quota_notices_total', {instance, status: row.quota_notice});
+  if (typeof row?.model !== 'string' || typeof row.status !== 'number') return;
+  const l = {instance, model: row.model};
+  add(m, 'claude_bridge_requests_total', {...l, status: String(row.status)});
+  add(m, 'claude_bridge_failed_requests_total', l, row.status >= 400 || row.error ? 1 : 0);
+  for (const [type, field] of [['in', 'in_tokens'], ['out', 'out_tokens'], ['cache_read', 'cache_read'], ['cache_write', 'cache_write']])
+    if (typeof row[field] === 'number') add(m, 'claude_bridge_tokens_total', {...l, type}, row[field]);
+  if (typeof row.ms === 'number') observe(m, 'claude_bridge_request_duration_seconds', l, row.ms / 1000);
+  if (typeof row.first_text_ms === 'number') observe(m, 'claude_bridge_first_text_seconds', l, row.first_text_ms / 1000);
+  if (typeof row.utilization === 'number') add(m, 'claude_bridge_quota_utilization_percent', {instance, account: typeof row.account === 'string' ? row.account : 'default'}, row.utilization, undefined, true);
+}
+export const metricsText = (m: Metrics) => Object.entries(FAMILIES).filter(([name]) => m.has(name))
+  .flatMap(([name, [type, help]]) => [`# HELP ${name} ${help}`, `# TYPE ${name} ${type}`, ...[...m.get(name)!].map(([k, v]) => `${k} ${v}`)]).join('\n') + '\n';
 export type QuotaWindow = {utilization: number, resets_at?: string};
 export type LiveQuota = {windows: Record<string, QuotaWindow>} | {error: string};
 const USAGE_API = 'https://api.anthropic.com/api/oauth/usage';
@@ -713,6 +754,56 @@ export async function main(argv: string[], platform: string = process.platform):
         say('error' in r ? `${name}: ${r.error}` : usageText(name, r, n));
         if (r.live) say(quotaText(r.live));
       }
+      return 0;
+    }
+
+    if (command === 'serve-metrics') {
+      // A sidecar: it follows the same logs "usage" reads, so the bridge itself stays unchanged.
+      // Counters start at zero when it starts, which Prometheus' rate() treats as a reset.
+      const found = named === undefined ? installs() : [installed()];
+      if (!found.length) throw new Problem(`${NAME} is not installed here; there is no bridge to watch.`);
+      const host = plain('--host', text('host') ?? '127.0.0.1'), port = Number(portOf(text('port') ?? '9464'));
+      const follow = ({kind, dir, inst: i}: Install) => kind === 'systemd' ? ['journalctl', '-u', i.id, '-o', 'cat', '-f', '-n', '0']
+        : kind === 'docker' ? ['docker', 'logs', '-f', '--tail', '0', i.id]
+        : kind === 'launchd' ? ['tail', '-n', '0', '-F', join(dir, 'bridge.log')] : undefined;
+      const noLog = (f: Install) => `${f.inst.id} runs under "${NAME} serve", which keeps no log; only claude_bridge_up is reported for it`;
+      if (dry) {
+        for (const f of found) say(follow(f) ? `follow ${follow(f)!.join(' ')}` : `skip  ${noLog(f)}`);
+        say(`serve http://${bracket(host)}:${port}/metrics`);
+        return 0;
+      }
+      const m: Metrics = new Map(), children = new Set<ChildProcess>();
+      let stopping = false;
+      const watch = (f: Install, cmd: string[]) => {
+        if (stopping) return;
+        const child = spawn(cmd[0], cmd.slice(1), {stdio: ['ignore', 'pipe', 'pipe']});
+        children.add(child);
+        // Both streams: the bridge's warnings go to stderr, and docker logs keeps the two apart.
+        for (const s of [child.stdout!, child.stderr!]) createInterface({input: s}).on('line', l => recordLine(m, slot(f), l));
+        child.on('error', () => {});
+        // A recreated container or a journal without access ends the follower; it is tried again.
+        child.on('close', code => {
+          children.delete(child);
+          if (stopping) return;
+          console.error(`${NAME}: ${cmd.join(' ')} stopped (exit ${code}); retrying in 10 s`);
+          setTimeout(() => watch(f, cmd), 10_000);
+        });
+      };
+      let server: ReturnType<typeof Bun.serve>;
+      try {
+        server = Bun.serve({hostname: host, port, fetch: async req => {
+          if (new URL(req.url).pathname !== '/metrics') return new Response('not found\n', {status: 404});
+          const up = await Promise.all(found.map(async f => [slot(f), await answers(endpoint(config(f.dir)))] as const));
+          for (const [instance, ok] of up) add(m, 'claude_bridge_up', {instance}, ok ? 1 : 0, undefined, true);
+          return new Response(metricsText(m), {headers: {'content-type': 'text/plain; version=0.0.4'}});
+        }});
+      } catch (err) { throw new Problem(`cannot listen on ${host}:${port}: ${err instanceof Error ? err.message : err}`); }
+      for (const f of found) { const cmd = follow(f); if (cmd) watch(f, cmd); else console.error(`${NAME}: ${noLog(f)}`); }
+      say(`metrics: http://${bracket(host)}:${server.port}/metrics`);
+      await new Promise<void>(done => { process.once('SIGINT', () => done()); process.once('SIGTERM', () => done()); });
+      stopping = true;
+      for (const c of children) c.kill();
+      server.stop(true);
       return 0;
     }
 

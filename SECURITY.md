@@ -18,7 +18,7 @@ The bridge is a single shared secret in front of a quota-spending process. Its o
 - The CLI child never receives `BRIDGE_SECRET`, API keys or the subscription credential — its
   environment is built from an explicit allowlist (`PATH`, `HOME`, `USER`, optional `CLAUDE_CONFIG_DIR`,
   `CLAUDE_CODE_MAX_OUTPUT_TOKENS`, and two fixed feature switches).
-- Request bodies are capped at 32 MiB, unknown fields are rejected rather than forwarded, and a
+- Request bodies are capped at 32 MiB by default (`BRIDGE_MAX_BODY`), unknown fields are rejected rather than forwarded, and a
   tool call is relayed only when it names a tool the client offered in that request.
 - The bridge never runs a tool. The child is started with no built-in tools and is killed as soon
   as the model asks for one.

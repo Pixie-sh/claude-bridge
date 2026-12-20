@@ -18,7 +18,8 @@ BODY=$(mktemp); LOG=$(mktemp); DIR=$(mktemp -d)
 FAILED=0
 printf 'cli:    %s\nbridge: %s\nsecret: %s…\n\n' "$BRIDGE_CLI" "$URL" "${BRIDGE_SECRET:0:4}"
 
-bun bridge.ts >"$LOG" 2>&1 &
+# Keep the oversized-body check tied to the default, not a deployment's override.
+BRIDGE_MAX_BODY=32 bun bridge.ts >"$LOG" 2>&1 &
 SERVER=$!
 trap 'kill $SERVER 2>/dev/null; wait $SERVER 2>/dev/null; rm -rf "$BODY" "$LOG" "$DIR"' EXIT
 HEALTH=000

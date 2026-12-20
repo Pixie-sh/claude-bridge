@@ -2,13 +2,14 @@ import {test,expect,beforeEach,afterEach} from 'bun:test';
 import {file, sleep} from 'bun';
 import {bridge, accounts, expiresAt, type Account} from './bridge';
 import {once} from 'node:events';
+import {spawnSync} from 'node:child_process';
 import {mkdtemp, mkdir, readdir, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {deflateRawSync} from 'node:zlib';
 let server: ReturnType<typeof bridge>, url: string, base: string, dir: string;
-function start(turnTimeout?: number, maxQueue?: number) {
-  return bridge('test',[process.execPath,`${import.meta.dir}/fixtures/fake-cli.ts`,'--spawns',dir],turnTimeout,256*1024,maxQueue);
+function start(turnTimeout?: number, maxQueue?: number, maxBody = 256*1024) {
+  return bridge('test',[process.execPath,`${import.meta.dir}/fixtures/fake-cli.ts`,'--spawns',dir],turnTimeout,maxBody,maxQueue);
 }
 async function serve(s: ReturnType<typeof bridge>) {
   s.listen(0,'127.0.0.1'); await once(s,'listening');
@@ -74,6 +75,22 @@ test('rejects malformed input without spawning a child', async () => {
   expect(await spawnCount()).toBe(0);
   expect((await post('hello')).status).toBe(200);
   expect(await spawnCount()).toBe(1);
+});
+test('configured body limit is enforced and validated', async () => {
+  expect(() => bridge('test',['true'],undefined,0)).toThrow('BRIDGE_MAX_BODY');
+  server.close();
+  server = start(undefined, undefined, 1024); url = `${await serve(server)}/v1/messages`;
+  const res = await fetch(url,{method:'POST',headers:{'x-api-key':'test'},
+    body:JSON.stringify({model:'haiku',max_tokens:32,messages:[{role:'user',content:'x'.repeat(1024)}]})});
+  expect(res.status).toBe(413);
+  expect(await spawnCount()).toBe(0);
+});
+test('BRIDGE_MAX_BODY rejects invalid MiB values', () => {
+  for (const value of ['0','-1','1.5','nope']) {
+    const run = spawnSync(process.execPath,[`${import.meta.dir}/bridge.ts`], {env:{...process.env,BRIDGE_SECRET:'test',BRIDGE_MAX_BODY:value},encoding:'utf8'});
+    expect(run.status).not.toBe(0);
+    expect(run.stderr).toContain('BRIDGE_MAX_BODY');
+  }
 });
 test('passes alias, system prompt file and token setting, and no credentials', async () => {
   // Set the credential-shaped variables the child env allowlist must not forward, so these
@@ -352,6 +369,9 @@ test('turn timeout fails the turn and frees the slot', async () => {
     expect((await call('disconnect')).status).toBe(504);
     expect((await call('hello')).status).toBe(200);
   } finally { s.closeAllConnections(); s.close(); }
+});
+test('turn timeout must be a positive integer', () => {
+  for (const t of [NaN, 0, -1000, 1.5]) expect(() => start(t)).toThrow('BRIDGE_TURN_TIMEOUT');
 });
 test('a descendant holding the stdout pipe cannot wedge a slot', async () => {
   const s = start(150); const at = await serve(s);

@@ -46,8 +46,8 @@ models the account is entitled to use.
 Attachments are inline base64 only (`image`: JPEG, PNG, GIF, WebP; `document`: PDF, Office, text,
 or a `text/plain` text source). No URLs, file IDs or citations.
 
-Limits: 32 MiB body (and 32 MiB unpacked from Office files), 16 turns running, a queue of up to 32
-(`BRIDGE_MAX_QUEUE`, 0–32), 600 s per turn.
+Limits: 32 MiB body by default (`BRIDGE_MAX_BODY`, in MiB; and 32 MiB unpacked from Office files),
+16 turns running, a queue of up to 32 (`BRIDGE_MAX_QUEUE`, 0–32), 600 s per turn (`BRIDGE_TURN_TIMEOUT`).
 
 ## `POST /v1/messages` — response
 

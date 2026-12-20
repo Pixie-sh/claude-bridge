@@ -1,5 +1,5 @@
 import {test,expect} from 'bun:test';
-import {main, instance, parseEnv, endpoint, systemdUnit, launchdPlist, dockerFiles, litellmModels, litellmYaml, usageSummary, usageText, liveQuota, quotaText, VERSION, MODELS} from './cli';
+import {main, instance, parseEnv, endpoint, systemdUnit, launchdPlist, dockerFiles, litellmModels, litellmYaml, usageSummary, usageText, liveQuota, quotaText, recordLine, metricsText, type Metrics, VERSION, MODELS} from './cli';
 import {bridge} from './bridge';
 import {once} from 'node:events';
 import {createServer} from 'node:http';
@@ -48,6 +48,43 @@ test('usage adds up the bridge request log and ignores everything else', () => {
   expect(report).toContain('3 requests, 2 failed (last 50 log lines)');
   expect(report).toMatch(/m1\s+2\s+1\s+10\s+2\s+100\s+5/);
   expect(usageText('rs', usageSummary(''), '50')).toContain('not reported');
+});
+test('serve-metrics turns bridge log lines into Prometheus text', () => {
+  const m: Metrics = new Map();
+  for (const line of [
+    JSON.stringify({model:'m1',status:200,ms:1500,first_text_ms:400,in_tokens:10,out_tokens:2,cache_read:100,cache_write:5,utilization:37,account:'a'}),
+    'not json',
+    JSON.stringify({model:'m1',status:200,ms:700,error:'stream broke'}),
+    JSON.stringify({model:'m1',status:429,ms:1}),
+    JSON.stringify({quota_notice:'allowed_warning'}),
+  ]) recordLine(m, 'rs', line);
+  const t = metricsText(m);
+  expect(t).toContain('# TYPE claude_bridge_requests_total counter');
+  expect(t).toContain('claude_bridge_requests_total{instance="rs",model="m1",status="200"} 2');
+  expect(t).toContain('claude_bridge_requests_total{instance="rs",model="m1",status="429"} 1');
+  expect(t).toContain('claude_bridge_failed_requests_total{instance="rs",model="m1"} 2');
+  expect(t).toContain('claude_bridge_tokens_total{instance="rs",model="m1",type="cache_read"} 100');
+  expect(t).toContain('claude_bridge_request_duration_seconds_bucket{instance="rs",model="m1",le="1"} 2');
+  expect(t).toContain('claude_bridge_request_duration_seconds_bucket{instance="rs",model="m1",le="+Inf"} 3');
+  expect(t).toContain('claude_bridge_request_duration_seconds_count{instance="rs",model="m1"} 3');
+  expect(t).toContain('claude_bridge_first_text_seconds_sum{instance="rs",model="m1"} 0.4');
+  expect(t).toContain('claude_bridge_quota_utilization_percent{instance="rs",account="a"} 37');
+  expect(t).toContain('claude_bridge_quota_notices_total{instance="rs",status="allowed_warning"} 1');
+  expect(t).not.toContain('claude_bridge_up');
+});
+test('serve-metrics refuses to start with no bridge and dry-runs its followers', async () => {
+  expect((await cli(['serve-metrics'],'linux')).code).toBe(1);
+  const root = await temp();
+  process.env.XDG_CONFIG_HOME = root;
+  try {
+    await mkdir(join(root,'claude-bridge'),{recursive:true});
+    await writeFile(join(root,'claude-bridge/config.json'),JSON.stringify({instances:{default:{port:8787},b:{port:8788,runtime:'docker'}}}));
+    const r = await cli(['serve-metrics','--dry-run','--port','9999'],'linux');
+    expect(r.code).toBe(0);
+    expect(r.out).toContain('follow docker logs -f --tail 0 claude-bridge-b');
+    expect(r.out).toContain('skip  claude-bridge-default runs under');
+    expect(r.out).toContain('serve http://127.0.0.1:9999/metrics');
+  } finally { process.env.XDG_CONFIG_HOME = noConfig; await rm(root,{recursive:true,force:true}); }
 });
 test('openapi prints the documented routes and refuses to guess a format', async () => {
   const r = await cli(['openapi','--json']);

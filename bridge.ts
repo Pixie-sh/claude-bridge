@@ -353,6 +353,8 @@ function sse(res: ServerResponse, event: any) {
 export function bridge(secret: string, cli = ['claude'], turnTimeout = 600_000, maxBody = 32 * 1024 * 1024, maxQueue = 32, logins: Account[] = [{id:'default', config:process.env.CLAUDE_CONFIG_DIR}]) {
   if (!secret || secret.startsWith('sk-ant-oat')) throw new Error('Set BRIDGE_SECRET to a non-OAuth shared secret');
   if (!Number.isInteger(maxQueue) || maxQueue < 0 || maxQueue > 32) throw new Error('BRIDGE_MAX_QUEUE must be an integer from 0 to 32');
+  if (!Number.isInteger(turnTimeout) || turnTimeout <= 0) throw new Error('BRIDGE_TURN_TIMEOUT must be a positive integer of seconds');
+  if (!Number.isSafeInteger(maxBody) || maxBody <= 0) throw new Error('BRIDGE_MAX_BODY must be a positive integer of bytes');
   let active = 0, rotation = 0;
   const queue = new Set<() => void>();
   // Tools offered to each running child, keyed by the unguessable path token of its MCP endpoint.
@@ -578,7 +580,12 @@ export function bridge(secret: string, cli = ['claude'], turnTimeout = 600_000, 
 }
 if (import.meta.main) {
   const maxQueue = process.env.BRIDGE_MAX_QUEUE?.trim();
-  const server = bridge(process.env.BRIDGE_SECRET ?? '', process.env.BRIDGE_CLI?.split(' '), undefined, undefined,
+  const turnTimeout = process.env.BRIDGE_TURN_TIMEOUT?.trim();
+  const maxBody = process.env.BRIDGE_MAX_BODY?.trim();
+  const bodyMiB = maxBody === undefined ? undefined : Number(maxBody);
+  if (bodyMiB !== undefined && (!Number.isSafeInteger(bodyMiB) || bodyMiB <= 0 || !Number.isSafeInteger(bodyMiB * 1024 * 1024))) throw new Error('BRIDGE_MAX_BODY must be a positive integer of MiB');
+  const server = bridge(process.env.BRIDGE_SECRET ?? '', process.env.BRIDGE_CLI?.split(' '),
+    turnTimeout === undefined ? undefined : Number(turnTimeout || NaN) * 1000, bodyMiB === undefined ? undefined : bodyMiB * 1024 * 1024,
     maxQueue === undefined ? undefined : Number(maxQueue || NaN), accounts());
   server.on('error', e => { console.error(`bridge: ${e.message}`); process.exit(1); });
   // Tells a parent that asked (claude-bridge serve) that the address is bound; nobody else is listening for it.

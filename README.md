@@ -64,6 +64,8 @@ use those credits without prompting. Check your account's usage settings before 
 | `BRIDGE_HOST` | `127.0.0.1` | Bind address. Keep it loopback unless something in front of it authenticates. |
 | `BRIDGE_PORT` | `8787` | Bind port. |
 | `BRIDGE_MAX_QUEUE` | `32` | Waiting requests per instance (`0` to `32`); up to 16 turns run at a time. |
+| `BRIDGE_MAX_BODY` | `32` | Maximum request body in MiB (positive integer). Image-heavy histories may need a higher per-instance value. |
+| `BRIDGE_TURN_TIMEOUT` | `600` | Seconds a turn may run after admission before the child is killed and the turn fails (`504`, or an SSE `error` once streaming). |
 | `BRIDGE_EMPTY_SYSTEM` | off | Send an empty system prompt when the client omits one. Intended to cut prompt-cache tokens for workloads that don't want the CLI's default prompt; the saving is unmeasured. |
 
 | `BRIDGE_CLI` | `claude` | Command used for each turn, split on spaces. Intended for rehearsing against a stand-in (see `./smoke.sh`) — pointing it at something else is how you test, not how you run in production. |
@@ -117,7 +119,7 @@ in UTF-8 or UTF-16 with a byte order mark (CSV, Markdown, JSON, source code and 
 are recognized by their content, whatever the `media_type`, except images, which go by it. Other
 binary files, including audio, video and the older `.doc`, `.xls` and `.ppt`, are a `400`. The
 bridge does not fetch URLs or accept file IDs, paths or citations. Attachments count toward the
-32 MiB request cap and are also subject to Claude's model limits.
+32 MiB request cap by default (`BRIDGE_MAX_BODY`) and are also subject to Claude's model limits.
 
 Office files reach the model as text only: Word paragraphs, tables, headers, footers and notes;
 slides in show order with speaker notes; and every sheet, hidden ones included, as tab-separated
@@ -148,13 +150,13 @@ Up to 16 children run at a time and 32 requests may wait by default; anything pa
 A deeper queue does not increase throughput: long turns can make callers time out while waiting.
 For sustained agent workloads, limit concurrent calls to 16 per instance.
 Before SSE headers, failures use real HTTP statuses (`400` invalid input,
-`401` wrong key, `404` unknown route, `413` body over 32 MiB, `429` busy or cooled down, `502`
+`401` wrong key, `404` unknown route, `413` body over the configured cap (32 MiB by default), `429` busy or cooled down, `502`
 failed or incomplete CLI response, `504` child deadline passed). When the CLI itself reports a
 failed request, such as an unknown model id, its error line is the `502` message. After headers the status stays `200` and
 the failure arrives as an SSE `error` event instead of `message_stop`. A quota `rejected` notice
 sets a process-local cooldown from its `resetsAt`, capped at one hour so a misread timestamp can't
 park traffic indefinitely; an `allowed_warning` is logged and does not block traffic. A turn that
-outlives the 600 s child deadline is cut there and reported as `504` (logged with `timeout: true`),
+outlives the child deadline (`BRIDGE_TURN_TIMEOUT`, default 600 s) is cut there and reported as `504` (logged with `timeout: true`),
 which is also what bounds the damage if a CLI descendant keeps the stdout pipe open after its parent exits.
 
 ## Installing as a service
@@ -509,6 +511,32 @@ The bridge writes JSON turn logs with `model`, `status`, `aborted`, `timeout` (o
 failure), and `quota_notice` warnings. Count a turn with an `error` as a failure even if its HTTP
 status is `200`: a stream can fail after headers are sent. Clients should check for the SSE
 `error` event or a missing `message_stop` before treating a stream as complete.
+
+For Prometheus and Grafana, run the sidecar beside the bridges:
+
+```sh
+claude-bridge serve-metrics [--instance <id>] [--host 127.0.0.1] [--port 9464]
+```
+
+It follows each bridge's log (the journal, `docker logs` or `bridge.log`, read the same way
+`usage` reads it) and serves `GET /metrics` in Prometheus text format. The bridge itself is
+unchanged. Series, all labelled with `instance`:
+
+| Metric | Labels | |
+|---|---|---|
+| `claude_bridge_up` | | 1 when `/health` answers at scrape time |
+| `claude_bridge_requests_total` | `model`, `status` | turns answered |
+| `claude_bridge_failed_requests_total` | `model` | status ≥ 400, or an `error` after a 200 stream started |
+| `claude_bridge_tokens_total` | `model`, `type` (`in`, `out`, `cache_read`, `cache_write`) | tokens the CLI reported |
+| `claude_bridge_request_duration_seconds` | `model` | histogram of whole turns |
+| `claude_bridge_first_text_seconds` | `model` | histogram of time to first text |
+| `claude_bridge_quota_utilization_percent` | `account` | last observed session quota |
+| `claude_bridge_quota_notices_total` | `status` | quota warnings |
+
+Counters start at zero when the sidecar starts, and only new log lines are counted, so use
+`rate()`/`increase()`. Reading the journal needs root (or the `systemd-journal` group). An
+instance run with `claude-bridge serve` keeps no log, so only `claude_bridge_up` is reported for it.
+The endpoint has no authentication: keep it on loopback or a trusted network.
 
 Start with a liveness probe and journal-based error and latency monitoring. If you need a signal
 that the subscription still works, add a low-frequency, opt-in Haiku probe through the gateway
