@@ -82,7 +82,15 @@ but a clean directory and a dedicated identity are what actually bound the blast
 
 ## Wire contract
 
+The overall API schema (routes, errors, what is out of scope) is in [API.md](API.md);
+`claude-bridge openapi --json` prints it as an OpenAPI 3.1 document.
+
 `GET /health` → `ok`, unauthenticated liveness only (not a login or quota check).
+
+`GET /v1/models` lists the pinned Haiku, Sonnet, Opus and Fable model IDs used by the gateway
+command. It requires the bridge `x-api-key`, returns the whole catalog in one Anthropic-style
+page, and spends no quota. It does not check which models your account is entitled to use.
+The `created_at` field uses the Unix epoch because the bridge does not track model release dates.
 `POST /v1/messages` → the request fields below; anything else 404s. Routes match the URL path, so
 a query string does not change routing.
 
@@ -402,6 +410,8 @@ the single file `bridge.ts` and does not need the command to run. Until it is in
 | `claude-bridge serve [--instance <id>] [--runtime local\|docker]` | Runs an instance with its settings from `~/.config/claude-bridge`: a process in this terminal, or a container (`--detach` for the background). See [Several accounts on one host](#several-accounts-on-one-host). |
 | `claude-bridge auth [login\|logout\|status]` | Signs an instance in to its own Claude account, wherever it keeps its login: its `login/` directory for a `serve` instance of either runtime, its user for systemd (as root). Shows no email address. |
 | `claude-bridge status` | Service state, a `/health` probe of the endpoint, and whether the service user is logged in. Exits non-zero when the endpoint is not answering. Spends no quota. |
+| `claude-bridge usage [--live] [-n 10000] [--format json]` | Requests and tokens per model, read back from the instance's log. `--live` adds each rotation account's current quota (5-hour session and weekly windows with reset times), asked of Anthropic's undocumented `/api/oauth/usage` endpoint the way Claude Code's `/usage` does. It reads each account's stored access token and never refreshes it, so an expired token shows as such until the bridge's next turn. Needs read access to the logins (root for a systemd service). Spends no model quota. |
+| `claude-bridge openapi --json` | Prints the bridge's HTTP API as an OpenAPI 3.1 document (see [API.md](API.md)). Needs no install and no login. |
 | `claude-bridge logs [-f] [-n 50]` | The service's log, optionally following. |
 | `claude-bridge service install` | Linux: a systemd service under a dedicated `claude-bridge` user, run as root. macOS: a launchd agent that runs as you, because the login is in your keychain. |
 | `claude-bridge key show` / `key rotate` | Prints the bridge key, or replaces it and restarts the bridge. |

@@ -9,6 +9,8 @@ import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
+import { MODELS, accounts, type Account } from './bridge';
+export { MODELS };
 
 const NAME = 'claude-bridge';
 // Stamped into every install, so "status" can tell a running bridge's code from this CLI's.
@@ -50,8 +52,6 @@ export function instance(name?: string): Instance {
   return {name, id, home: `/var/lib/${id}`, conf: name ? `${SYSTEM_DIR}/instances/${name}` : SYSTEM_DIR};
 }
 const plistPath = () => join(home(), 'Library/LaunchAgents', `${NAME}.plist`);
-// Gateway alias suffix and the Anthropic model id behind it.
-export const MODELS: Record<string,string> = {'haiku5.5':'claude-haiku-5-5', 'sonnet5.5':'claude-sonnet-5-5', 'opus5.5':'claude-opus-5-5', 'fable5.2':'claude-fable-5-2'};
 const USAGE = `usage: ${NAME} <command> [--instance <id>]
 
   version                   print CLI version and source commit (also --version)
@@ -59,7 +59,9 @@ const USAGE = `usage: ${NAME} <command> [--instance <id>]
   auth [login|logout|status]  sign an instance in to its own Claude account (default: login)
   status                    state, endpoint health and login of every instance
   usage [-n <lines>]        requests and tokens per model, read back from each instance's log
+                            --live adds each account's quota, asked of Anthropic as /usage does
                             --format json for machine-readable output
+  openapi --json            print the bridge's HTTP API as an OpenAPI 3.1 document
   logs [-f] [-n <lines>]    logs of a service or a container
   key show | rotate         print the bridge key, or replace it
   service install           install and start as a systemd service (Linux, as root)
@@ -115,6 +117,50 @@ export function usageText(name: string, s: ReturnType<typeof usageSummary>, line
     ...rows.map(row => row.map((v, i) => i ? v.padStart(widths[i]) : v.padEnd(widths[i])).join('  ')),
     'Tokens are reported totals only; older requests may have no token counts.'].join('\n');
 }
+export type QuotaWindow = {utilization: number, resets_at?: string};
+export type LiveQuota = {windows: Record<string, QuotaWindow>} | {error: string};
+const USAGE_API = 'https://api.anthropic.com/api/oauth/usage';
+// One account's quota from the endpoint Claude Code's own /usage reads. It is undocumented, so a
+// changed reply reads as "unavailable", never as a crash. The token is never refreshed here:
+// that would write the account's login, which belongs to the bridge's CLI.
+export async function liveQuota(a: Account, home: string, url = USAGE_API): Promise<LiveQuota> {
+  let token: string | undefined, expires = 0;
+  try {
+    if (a.token) token = readFileSync(a.token, 'utf8').trim();
+    else {
+      const o = JSON.parse(readFileSync(join(a.config ?? join(home, '.claude'), '.credentials.json'), 'utf8')).claudeAiOauth ?? {};
+      token = typeof o.accessToken === 'string' ? o.accessToken : undefined;
+      expires = Number(o.expiresAt) || 0;
+    }
+  } catch (err) {
+    return {error: (err as NodeJS.ErrnoException)?.code === 'EACCES' ? 'login not readable (run as root or as the instance user)' : 'no login file'};
+  }
+  if (!token) return {error: 'no access token in the login'};
+  if (expires && expires < Date.now()) return {error: 'access token expired; the bridge refreshes it on its next turn'};
+  let r: Response;
+  try { r = await fetch(url, {headers: {authorization: `Bearer ${token}`, 'anthropic-beta': 'oauth-2025-04-20'}, signal: AbortSignal.timeout(10_000)}); }
+  catch { return {error: 'usage endpoint unreachable'}; }
+  if (r.status === 401) return {error: 'access token refused; the bridge refreshes it on its next turn'};
+  if (!r.ok) return {error: `usage endpoint answered HTTP ${r.status}`};
+  let body: unknown;
+  try { body = await r.json(); } catch { return {error: 'usage endpoint answered no JSON'}; }
+  // Only the windows are kept: the same reply may carry account details.
+  const windows: Record<string, QuotaWindow> = {};
+  for (const [k, v] of Object.entries(body && typeof body === 'object' ? body : {})) {
+    const w = v as {utilization?: unknown, resets_at?: unknown} | null;
+    if (typeof w?.utilization === 'number') windows[k] = {utilization: w.utilization, ...(typeof w.resets_at === 'string' ? {resets_at: w.resets_at} : {})};
+  }
+  return Object.keys(windows).length ? {windows} : {error: 'usage endpoint reported no quota windows'};
+}
+const WINDOW_NAMES: Record<string, string> = {five_hour: 'session (5h)', seven_day: 'week', seven_day_opus: 'week Opus', seven_day_sonnet: 'week Sonnet'};
+export function quotaText(live: Record<string, LiveQuota>): string {
+  const when = (iso?: string) => {
+    const d = new Date(iso ?? '');
+    return Number.isNaN(d.getTime()) ? '' : ` resets ${d.toLocaleString('en-GB', {weekday: 'short', hour: '2-digit', minute: '2-digit'})}`;
+  };
+  return ['Account quota (live, from Anthropic):', ...Object.entries(live).map(([id, q]) => `  ${id}: ${'error' in q ? q.error
+    : Object.entries(q.windows).map(([k, w]) => `${WINDOW_NAMES[k] ?? k} ${Math.round(w.utilization)}%${when(w.resets_at)}`).join(', ')}`)].join('\n');
+}
 const readEnv = (path: string) => { try { return parseEnv(readFileSync(path, 'utf8')); } catch { return {}; } };
 // These files are read by systemd, by a shell and by Docker, which quote differently; values
 // that need no quoting are the only ones all three agree on.
@@ -123,6 +169,57 @@ function plain(name: string, value: string) {
   return value;
 }
 // One spelling per port, so "08787" cannot slip past a claim on 8787.
+// The bridge's HTTP surface as OpenAPI 3.1, kept by hand beside API.md; the internal /mcp/<uuid> route is left out.
+export function openapiSpec() {
+  const ids = Object.values(MODELS);
+  const ref = (name: string) => ({$ref: `#/components/schemas/${name}`});
+  const json = (schema: Record<string, unknown>) => ({'application/json': {schema}});
+  const error = (description: string) => ({description, content: json(ref('Error'))});
+  const errors = {400: error('Invalid request'), 401: error('Wrong or missing x-api-key'), 404: error('Unknown route or method'),
+    413: error('Request too large'), 429: {...error('Bridge busy, or every account rate limited'), headers: {'retry-after': {schema: {type: 'integer'}}}},
+    502: error('CLI failure, failed login, malformed or incomplete output'), 503: error('No usable Claude login'), 504: error('Turn timed out')};
+  const block = {type: 'object', required: ['type'], properties: {type: {enum: ['text', 'image', 'document', 'tool_use', 'tool_result', 'thinking', 'redacted_thinking']}}, additionalProperties: true};
+  return {
+    openapi: '3.1.0',
+    info: {title: NAME, version: VERSION, description: 'Anthropic Messages endpoint backed by a Claude Code subscription login. See API.md.'},
+    servers: [{url: 'http://127.0.0.1:8787'}],
+    security: [{apiKey: []}],
+    paths: {
+      '/health': {get: {operationId: 'health', security: [], summary: 'Liveness only', responses: {200: {description: 'ok', content: {'text/plain': {schema: {const: 'ok'}}}}}}},
+      '/v1/models': {get: {operationId: 'listModels', summary: 'Fixed model catalog, one page', responses: {200: {description: 'Models', content: json(ref('ModelList'))}, 401: errors[401]}}},
+      '/v1/messages': {post: {operationId: 'createMessage', summary: 'One turn; the first complete message is the whole reply',
+        requestBody: {required: true, content: json(ref('MessageRequest'))},
+        responses: {200: {description: 'A message, or an SSE stream when stream is true', content: {...json(ref('Message')), 'text/event-stream': {schema: {type: 'string'}}}}, ...errors}}},
+    },
+    components: {
+      securitySchemes: {apiKey: {type: 'apiKey', in: 'header', name: 'x-api-key'}},
+      schemas: {
+        Model: {type: 'object', required: ['type', 'id', 'display_name', 'created_at'], properties: {type: {const: 'model'}, id: {enum: ids}, display_name: {type: 'string'}, created_at: {type: 'string', format: 'date-time'}}},
+        ModelList: {type: 'object', required: ['data', 'has_more'], properties: {data: {type: 'array', items: ref('Model')}, first_id: {type: ['string', 'null']}, last_id: {type: ['string', 'null']}, has_more: {const: false}}},
+        ContentBlock: block,
+        MessageRequest: {type: 'object', required: ['model', 'messages', 'max_tokens'], additionalProperties: false, properties: {
+          model: {type: 'string', pattern: '^(claude-)?(opus|sonnet|haiku|fable)$|^claude-[a-z0-9.-]+$'},
+          messages: {type: 'array', minItems: 1, items: {type: 'object', required: ['role', 'content'], properties: {role: {enum: ['user', 'assistant']}, content: {oneOf: [{type: 'string'}, {type: 'array', items: ref('ContentBlock')}]}}}},
+          max_tokens: {type: 'integer', minimum: 1},
+          system: {oneOf: [{type: 'string'}, {type: 'array', items: {type: 'object', required: ['type', 'text'], properties: {type: {const: 'text'}, text: {type: 'string'}}}}]},
+          stream: {type: 'boolean'},
+          thinking: {type: 'object', required: ['type'], properties: {type: {enum: ['enabled', 'disabled', 'adaptive']}, budget_tokens: {type: 'integer', minimum: 1}, display: {enum: ['summarized', 'omitted']}}},
+          output_config: {type: 'object', required: ['effort'], additionalProperties: false, properties: {effort: {enum: ['low', 'medium', 'high', 'xhigh', 'max']}}},
+          tools: {type: 'array', items: {type: 'object', required: ['name', 'input_schema'], properties: {type: {const: 'custom'}, name: {type: 'string', pattern: '^[A-Za-z0-9_-]{1,64}$'}, description: {type: 'string'}, input_schema: {type: 'object'}}}},
+          tool_choice: {type: 'object', description: 'Only {"type":"none"} has an effect; anything else behaves as auto.'},
+          ...Object.fromEntries(['temperature', 'top_p', 'top_k', 'stop_sequences', 'metadata'].map(k => [k, {description: 'Accepted and ignored'}])),
+        }},
+        Message: {type: 'object', required: ['id', 'type', 'role', 'content', 'model', 'usage'], properties: {
+          id: {type: 'string'}, type: {const: 'message'}, role: {const: 'assistant'}, model: {type: 'string'},
+          content: {type: 'array', items: ref('ContentBlock')}, stop_reason: {type: ['string', 'null']}, stop_sequence: {type: ['string', 'null']},
+          usage: {type: 'object', properties: Object.fromEntries(['input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'].map(k => [k, {type: 'integer'}]))},
+        }},
+        Error: {type: 'object', required: ['type', 'error'], properties: {type: {const: 'error'}, error: {type: 'object', required: ['type', 'message'], properties: {
+          type: {enum: ['invalid_request_error', 'authentication_error', 'not_found_error', 'request_too_large', 'rate_limit_error', 'api_error']}, message: {type: 'string'}}}}},
+      },
+    },
+  };
+}
 function portOf(value: string) {
   const n = /^\d{1,5}$/.test(value) ? Number(value) : 0;
   if (n < 1 || n > 65535) throw new Problem(`--port must be a whole number from 1 to 65535: ${value}`);
@@ -307,7 +404,7 @@ export async function main(argv: string[], platform: string = process.platform):
     host: {type: 'string'}, port: {type: 'string'}, cli: {type: 'string'}, dir: {type: 'string'}, 'dry-run': {type: 'boolean'},
     'api-base': {type: 'string'}, prefix: {type: 'string'}, models: {type: 'string'}, 'access-group': {type: 'string'},
     apply: {type: 'boolean'}, 'litellm-url': {type: 'string'}, yes: {type: 'boolean'}, instance: {type: 'string'}, runtime: {type: 'string'}, detach: {type: 'boolean', short: 'd'},
-    format: {type: 'string'},
+    format: {type: 'string'}, json: {type: 'boolean'}, live: {type: 'boolean'},
   }}); } catch (err) { console.error(`${NAME}: ${err instanceof Error ? err.message.split('\n')[0] : err}`); return 2; }
   const {values, positionals} = parsed;
   const named = typeof values.instance === 'string' ? values.instance : undefined;
@@ -581,8 +678,17 @@ export async function main(argv: string[], platform: string = process.platform):
       const n = text('lines') ?? '10000';
       if (!/^\d+$/.test(n)) throw new Problem(`-n must be a number: ${n}`);
       const found = named === undefined ? installs() : [installed()];
-      const reports: Record<string, ReturnType<typeof usageSummary> | {error: string}> = {};
-      for (const {kind, dir, inst: i} of found) {
+      const reports: Record<string, (ReturnType<typeof usageSummary> | {error: string}) & {live?: Record<string, LiveQuota>}> = {};
+      // The accounts an instance rotates over, found where its bridge finds them. An older Docker
+      // install keeps its login in a named volume, which is not read from here.
+      const pool = ({kind, dir, inst: i, legacy}: Install) => {
+        if (legacy) return undefined;
+        const h = kind === 'systemd' ? i.home : home();
+        const login = kind === 'systemd' ? (existsSync(`${i.home}/login`) ? `${i.home}/login` : undefined) : kind === 'launchd' ? undefined : join(dir, 'login');
+        return {home: h, accounts: accounts({HOME: h, BRIDGE_ACCOUNTS_DIR: config(dir).BRIDGE_ACCOUNTS_DIR, ...(login ? {CLAUDE_CONFIG_DIR: login} : {})})};
+      };
+      for (const f of found) {
+        const {kind, dir, inst: i} = f;
         const name = i.name ?? 'default';
         // Whatever holds the bridge's stdout is asked for its tail; a foreground serve writes to its
         // own terminal, which nothing kept, so there is nothing to read back.
@@ -594,12 +700,26 @@ export async function main(argv: string[], platform: string = process.platform):
         reports[name] = logs.ok ? summary
           : kind === 'local' ? {error: `no logs kept: ${name} writes to the terminal of its "${NAME} serve"`}
           : {error: `could not read the logs of ${i.id} (journal access needs root on many systems)`};
+        if (flags.live) {
+          const p = pool(f), live: Record<string, LiveQuota> = {};
+          if (!p) live.default = {error: 'login is in a Docker volume; not read from here'};
+          else for (const a of p.accounts) live[a.id] = await liveQuota(a, p.home);
+          reports[name].live = live;
+        }
       }
       if (format === 'json') { say(JSON.stringify(named === undefined ? reports : reports[serveName], null, 2)); return 0; }
       if (!Object.keys(reports).length) { say('no bridges installed here'); return 0; }
       for (const [name, r] of Object.entries(reports)) {
         say('error' in r ? `${name}: ${r.error}` : usageText(name, r, n));
+        if (r.live) say(quotaText(r.live));
       }
+      return 0;
+    }
+
+    if (command === 'openapi') {
+      // JSON is the only format; the flag is required so a later YAML default would not change what scripts get.
+      if (!flags.json) throw new Problem(`usage: ${NAME} openapi --json`);
+      say(JSON.stringify(openapiSpec(), null, 2));
       return 0;
     }
 
