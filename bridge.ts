@@ -53,6 +53,8 @@ const digest = (value: string) => createHash('sha256').update(value).digest();
 // Ceiling for a quota cooldown: a misread `resetsAt` must not park traffic indefinitely, and a
 // short cooldown self-heals because the next rejected turn re-sets it.
 const MAX_COOLDOWN = 3_600_000;
+// Keychain logins and permission changes may not update the credential timestamp.
+const BROKEN_RETRY = 300_000;
 // Client tools reach the CLI as an MCP server with this name, so the model sees them prefixed.
 const TOOL_PREFIX = 'mcp__bridge__';
 // Accepted so gateway requests pass, but the CLI has no control for them: they change nothing.
@@ -353,14 +355,23 @@ function sse(res: ServerResponse, event: any) {
 export function bridge(secret: string, cli = ['claude'], turnTimeout = 600_000, maxBody = 32 * 1024 * 1024, maxQueue = 32, logins: Account[] = [{id:'default', config:process.env.CLAUDE_CONFIG_DIR}]) {
   if (!secret || secret.startsWith('sk-ant-oat')) throw new Error('Set BRIDGE_SECRET to a non-OAuth shared secret');
   if (!Number.isInteger(maxQueue) || maxQueue < 0 || maxQueue > 32) throw new Error('BRIDGE_MAX_QUEUE must be an integer from 0 to 32');
+  if (!Number.isInteger(turnTimeout) || turnTimeout <= 0) throw new Error('BRIDGE_TURN_TIMEOUT must be a positive integer of seconds');
+  if (!Number.isSafeInteger(maxBody) || maxBody <= 0) throw new Error('BRIDGE_MAX_BODY must be a positive integer of bytes');
   let active = 0, rotation = 0;
   const queue = new Set<() => void>();
   // Tools offered to each running child, keyed by the unguessable path token of its MCP endpoint.
   const offered = new Map<string, Block[]>();
-  // Each account keeps its own quota cooldown, failed-login mark and count of running turns.
-  type Pooled = Account & {reset: number, active: number, broken?: number, warned: number};
+  // Each account keeps its own quota cooldown, failed-login mark, recovery reservation and count
+  // of running turns.
+  type Pooled = Account & {reset: number, active: number, broken?: number, brokenAt?: number, warned: number, recovering?: boolean};
   const pool: Pooled[] = logins.map(a => ({...a, reset:0, active:0, warned:0}));
-  const usable = (a: Pooled) => a.reset <= Date.now() && (a.broken === undefined || stamp(a) !== a.broken);
+  const usable = (a: Pooled) => {
+    if (a.recovering || a.reset > Date.now()) return false;
+    if (a.broken === undefined) return true;
+    const at = stamp(a);
+    return (at !== 0 && at !== a.broken)
+      || (a.brokenAt !== undefined && Date.now() - a.brokenAt >= BROKEN_RETRY);
+  };
   // The usable account with the fewest running turns; ties go round in turn.
   const pick = (tried: Set<string>) => {
     const start = rotation++;
@@ -430,6 +441,7 @@ export function bridge(secret: string, cli = ['claude'], turnTimeout = 600_000, 
       acquired = true; ready(); abort.signal.throwIfAborted();
       // One account's try at the turn. What another account could still answer (a rate limit, a
       // failed login) is thrown as a Failure marked failover.
+      let recovering = false;
       const attempt = async (a: Pooled) => {
         const limited = () => { if (a.reset > Date.now()) throw new Failure(429, 'Subscription rate limited', Math.ceil((a.reset - Date.now()) / 1000), true); };
         // Once a day per account, while a sign-in is due within 3 days. Only the date is read.
@@ -448,9 +460,23 @@ export function bridge(secret: string, cli = ['claude'], turnTimeout = 600_000, 
           ...b.thinking, ...(b.effort ? ['--effort',b.effort] : []),
           ...(system === undefined ? [] : system ? ['--system-prompt-file',file] : ['--system-prompt','']),
           ...(b.tools.length ? ['--mcp-config',JSON.stringify({mcpServers:{bridge:{type:'http',url:`http://${host}:${req.socket.localPort}${token}`}}})] : [])];
+        // A token reaches only the child of its own account, read fresh so a new one needs no
+        // restart. One that cannot be read is a failed login for this turn: the account is set
+        // aside like one the CLI rejects, so a healthy sibling can still answer.
+        // A late failure must not mark credentials replaced during this attempt as broken.
+        const attemptedStamp = stamp(a);
+        const loginFailed = () => {
+          a.broken = attemptedStamp;
+          a.brokenAt = Date.now();
+          return new Failure(502, 'Claude login failed', 0, true);
+        };
+        let oauth: string | undefined;
+        if (a.token) {
+          try { oauth = readFileSync(a.token, 'utf8').trim(); }
+          catch { throw loginFailed(); }
+        }
         const env: NodeJS.ProcessEnv = { PATH:process.env.PATH, HOME:process.env.HOME, USER:process.env.USER, CLAUDE_CONFIG_DIR:a.config, CLAUDE_CODE_MAX_OUTPUT_TOKENS:String(b.max),
-          // A token reaches only the child of its own account, read fresh so a new one needs no restart.
-          ...(a.token ? {CLAUDE_CODE_OAUTH_TOKEN:readFileSync(a.token, 'utf8').trim()} : {}),
+          ...(oauth === undefined ? {} : {CLAUDE_CODE_OAUTH_TOKEN:oauth}),
           // Deferred tool loading would hide the client's tools behind a search tool it never asked for.
           ENABLE_TOOL_SEARCH:'false', ENABLE_CLAUDEAI_MCP_SERVERS:'0' };
         let reap = async () => {};
@@ -500,7 +526,7 @@ export function bridge(secret: string, cli = ['claude'], turnTimeout = 600_000, 
             }
             if (stopped) break;
             // A login that is expired, revoked or missing; the CLI makes no request for it.
-            if (row.type === 'assistant' && row.error === 'authentication_failed') { a.broken = stamp(a); throw new Failure(502, 'Claude login failed', 0, true); }
+            if (row.type === 'assistant' && row.error === 'authentication_failed') throw loginFailed();
             // A result row before any complete message is the CLI reporting a failed request; its
             // text is the CLI's own error line, which is what the caller needs to see.
             if (row.type === 'result') { limited(); throw new Failure(502, `Claude CLI error: ${String(row.result || row.subtype).slice(0,300)}`); }
@@ -509,7 +535,13 @@ export function bridge(secret: string, cli = ['claude'], turnTimeout = 600_000, 
             const block = message?.content[e.index];
             if (e.type.startsWith('content_block_') && e.type !== 'content_block_start' && !block) throw new Error('Unknown block index');
             switch (e.type) {
-              case 'message_start': message = e.message; break;
+              case 'message_start':
+                // Authentication succeeded. Don't block other turns for the rest of a long stream.
+                if (recovering) {
+                  a.broken = a.brokenAt = undefined;
+                  recovering = a.recovering = false;
+                }
+                message = e.message; break;
               case 'content_block_start': {
                 let cb = e.content_block;
                 if (cb.type === 'tool_use') {
@@ -554,11 +586,15 @@ export function bridge(secret: string, cli = ['claude'], turnTimeout = 600_000, 
         const a = pick(tried);
         if (!a) throw exhausted(failed);
         tried.add(a.id); used = a.id;
+        // Reserve before yielding; only this attempt may release its reservation.
+        recovering = a.broken !== undefined;
+        if (recovering) a.recovering = true;
         try { await attempt(a); break; }
         catch (err) {
           if (!(err instanceof Failure && err.failover) || res.headersSent || abort.signal.aborted) throw err;
           failed = err;
         }
+        finally { if (recovering) a.recovering = false; }
       }
     } catch (err) {
       const f = err instanceof Failure ? err : timedOut ? new Failure(504,'Claude CLI turn timed out') : new Failure(502,'Claude CLI request failed');
@@ -578,7 +614,12 @@ export function bridge(secret: string, cli = ['claude'], turnTimeout = 600_000, 
 }
 if (import.meta.main) {
   const maxQueue = process.env.BRIDGE_MAX_QUEUE?.trim();
-  const server = bridge(process.env.BRIDGE_SECRET ?? '', process.env.BRIDGE_CLI?.split(' '), undefined, undefined,
+  const turnTimeout = process.env.BRIDGE_TURN_TIMEOUT?.trim();
+  const maxBody = process.env.BRIDGE_MAX_BODY?.trim();
+  const bodyMiB = maxBody === undefined ? undefined : Number(maxBody);
+  if (bodyMiB !== undefined && (!Number.isSafeInteger(bodyMiB) || bodyMiB <= 0 || !Number.isSafeInteger(bodyMiB * 1024 * 1024))) throw new Error('BRIDGE_MAX_BODY must be a positive integer of MiB');
+  const server = bridge(process.env.BRIDGE_SECRET ?? '', process.env.BRIDGE_CLI?.split(' '),
+    turnTimeout === undefined ? undefined : Number(turnTimeout || NaN) * 1000, bodyMiB === undefined ? undefined : bodyMiB * 1024 * 1024,
     maxQueue === undefined ? undefined : Number(maxQueue || NaN), accounts());
   server.on('error', e => { console.error(`bridge: ${e.message}`); process.exit(1); });
   // Tells a parent that asked (claude-bridge serve) that the address is bound; nobody else is listening for it.

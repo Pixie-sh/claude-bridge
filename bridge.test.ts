@@ -459,6 +459,53 @@ test('a failed login is set aside until it is signed in again', async () => {
     expect(seen.has('a')).toBe(true);
   } finally { await rm(root,{recursive:true,force:true}); }
 });
+test('only one turn retries a failed login, then normal concurrency resumes', async () => {
+  const root = await pool({a:'noauth'});
+  try {
+    expect((await post('hi')).status).toBe(502);
+    const login = join(root,'a','login');
+    await rm(join(login,'mode'));
+    await writeFile(join(login,'.credentials.json'),'{}');
+    const burst = async () => (await Promise.all([post('slow'), post('slow')])).map(r => r.status).sort();
+    expect(await burst()).toEqual([200,503]);
+    expect(await spawnCount()).toBe(2);
+    expect(await burst()).toEqual([200,200]);
+  } finally { await rm(root,{recursive:true,force:true}); }
+});
+test('a token that cannot be read fails over to a healthy account', async () => {
+  const root = await pool({a:'', b:''}, {a:'tok-a'});
+  try {
+    await rm(join(root,'a','token')); // the file vanished after the account was discovered
+    // a is picked first and cannot read its token: the turn fails over to b.
+    expect((await who()).account).toBe('b');
+    // Rotation keeps landing on a, but it stays set aside and b answers every turn.
+    for (let i = 0; i < 4; i++) expect((await who()).account).toBe('b');
+    expect(await spawnCount()).toBe(5); // only b ever reached the CLI
+    await writeFile(join(root,'a','token'),'tok-a');
+    const seen = new Set([(await who()).account, (await who()).account]);
+    expect(seen.has('tok-a')).toBe(true); // the token file is back: a is used at once
+  } finally { await rm(root,{recursive:true,force:true}); }
+});
+test('a late login failure does not park replacement credentials', async () => {
+  const token = join(dir,'token');
+  await writeFile(token,'old');
+  const cli = [process.execPath, '-e', `
+    await Bun.stdin.text();
+    if (process.env.CLAUDE_CODE_OAUTH_TOKEN === 'old') {
+      const path = process.env.CLAUDE_CONFIG_DIR + '/token';
+      await Bun.write(path, 'new');
+      require('node:fs').utimesSync(path, 1, 1);
+      console.log(JSON.stringify({type:'assistant', error:'authentication_failed'}));
+    } else if (process.env.CLAUDE_CODE_OAUTH_TOKEN === 'new') {
+      console.log(JSON.stringify({type:'result', result:'replacement reached'}));
+    }
+  `, '--'];
+  server.close();
+  server = bridge('test',cli,undefined,undefined,undefined,[{id:'a',config:dir,token}]);
+  url = `${await serve(server)}/v1/messages`;
+  expect((await post('hi')).status).toBe(502);
+  expect(await (await post('hi')).text()).toContain('replacement reached');
+});
 test('only a failed login and nothing else left fails as a login error', async () => {
   const root = await pool({a:'noauth'});
   try {
